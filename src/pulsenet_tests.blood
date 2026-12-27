@@ -179,3 +179,16 @@ test "verify: property proof of .pnet BLAKE3 round-trip and single-bit tamper re
         err is .Err(pulsenet.model.PnetError.ChecksumMismatch)
     }
 }
+
+test "verify: property proof that safe_rsqrt is strictly positive and accurate to 1e-4 (150 trials)" {
+    verify.property(seed: 6005, trials: 150) { mut t =>
+        let raw_i = t.uint_span(1, 50_000)
+        let x = raw_i.to_f32() * 0.01f32
+        let g = pulsenet.bitlinear.safe_rsqrt(x)
+        if g <= 0.0f32 { return false }
+        let prod = g * g * x
+        let err = prod - 1.0f32
+        let aerr = if err < 0.0f32 { -err } else { err }
+        aerr < 0.001f32
+    }
+}

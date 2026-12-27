@@ -260,10 +260,10 @@ pub fn safe_rsqrt(x: f32) -> f32 {
     // Initial guess via repeated halving/doubling
     let m: f64 = v
     let g: f64 = 1.0f64
-    while m > 4.0 { m *= 0.25; g *= 0.5 }
-    while m < 0.25 { m *= 4.0; g *= 2.0 }
-    // 6 Newton steps for `g = 1/sqrt(v)`: g <- g * (1.5 - 0.5 * v * g * g)
-    for _ in 0..6 {
+    // Keep m strictly inside [0.5, 2.0] so (1.5 - 0.5 * v * g^2) >= 0.5 > 0 ALWAYS (never flips sign!)
+    while m > 2.0 { m *= 0.25; g *= 0.5 }
+    while m < 0.5 { m *= 4.0; g *= 2.0 }
+    for _ in 0..8 {
         g = g * (1.5 - 0.5 * v * g * g)
     }
     g.to_f32()

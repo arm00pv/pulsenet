@@ -580,7 +580,11 @@ priv fn write_i8mat(mut out: std.bytes.Bytes, m: pulsenet.bitlinear.Int8Matrix) 
     out.push_u32_le(m.rows.to_u32())
     out.push_u32_le(m.cols.to_u32())
     for r in 0..m.rows { push_f32_le(mut out, m.row_scales[r]) }
-    for i in 0..m.weights.len() { out.push_byte(m.weights[i].to_u8()) }
+    for i in 0..m.weights.len() {
+        let wi = m.weights[i].to_i64()
+        let ub: u8 = if wi < 0 { (wi + 256).to_u8() } else { wi.to_u8() }
+        out.push_byte(ub)
+    }
 }
 
 priv fn read_i8mat(raw: [u8], mut pos: u64, limit: u64) -> pulsenet.bitlinear.Int8Matrix fails { PnetError } {
@@ -596,7 +600,9 @@ priv fn read_i8mat(raw: [u8], mut pos: u64, limit: u64) -> pulsenet.bitlinear.In
     }
     let weights: Vec<i8> = Vec.with_capacity(rows * cols)
     for _ in 0..(rows * cols) {
-        weights.push(raw[pos].to_i8())
+        let b = raw[pos].to_i64()
+        let sv: i8 = if b >= 128 { (b - 256).to_i8() } else { b.to_i8() }
+        weights.push(sv)
         pos += 1
     }
     pulsenet.bitlinear.Int8Matrix { rows, cols, row_scales, weights }
