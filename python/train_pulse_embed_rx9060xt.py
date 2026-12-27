@@ -38,16 +38,19 @@ class BtokLoader:
     def __init__(self, path: Path) -> None:
         raw = path.read_bytes()
         assert raw[:4] == b"BTOK", f"bad btok magic: {raw[:4]!r}"
-        ver, name_len, vocab_sz, n_merges = struct.unpack_from("<IIII", raw, 4)
-        pos = 20 + name_len
+        ver, name_len = struct.unpack_from("<II", raw, 4)
+        pos = 12 + name_len
+        (n_merges,) = struct.unpack_from("<I", raw, pos)
+        pos += 4
         self.merges: list[tuple[int, int, int]] = []
         self.merge_map: dict[tuple[int, int], int] = {}
-        for _ in range(n_merges):
-            a, b, nid = struct.unpack_from("<III", raw, pos)
-            pos += 12
+        for i in range(n_merges):
+            a, b = struct.unpack_from("<II", raw, pos)
+            pos += 8
+            nid = 256 + i
             self.merges.append((a, b, nid))
             self.merge_map[(a, b)] = nid
-        self.vocab_size = vocab_sz
+        self.vocab_size = 256 + n_merges
 
     def encode(self, text: str, max_len: int = 48) -> list[int]:
         ids = list(text.encode("utf-8"))[: max_len * 3]

@@ -26,6 +26,7 @@ import time
 import wave
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -38,15 +39,15 @@ TOK_BOS_AUD = 2258
 MM_VOCAB = 2264
 
 
-def read_wav_16k(path: Path, target_samples: int = 16000) -> list[float]:
+def read_wav_16k(path: Path, target_samples: int = 16000) -> np.ndarray:
     with wave.open(str(path), "rb") as wf:
         raw = wf.readframes(wf.getnframes())
-    n = len(raw) // 2
-    vals = struct.unpack(f"<{n}h", raw[: n * 2])
-    pcm = [v / 32768.0 for v in vals[:target_samples]]
-    if len(pcm) < target_samples:
-        pcm.extend([0.0] * (target_samples - len(pcm)))
-    return pcm
+    arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) * (1.0 / 32768.0)
+    if len(arr) >= target_samples:
+        return np.ascontiguousarray(arr[:target_samples], dtype=np.float32)
+    out = np.zeros(target_samples, dtype=np.float32)
+    out[: len(arr)] = arr
+    return out
 
 
 class BloodAudioFFI:
@@ -71,14 +72,14 @@ class BloodAudioFFI:
             ]
             self._lib.pulsenet_encode_audio_spectral_fsq.restype = ctypes.c_uint64
 
-    def encode_1s(self, pcm: list[float]) -> list[int]:
-        in_arr = (ctypes.c_float * len(pcm))(*pcm)
+    def encode_1s(self, pcm: np.ndarray) -> list[int]:
+        ptr = pcm.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         if self.spectral:
             out_arr = (ctypes.c_uint32 * 100)()
-            n = int(self._lib.pulsenet_encode_audio_spectral_fsq(in_arr, len(pcm), 320, out_arr, 100))
+            n = int(self._lib.pulsenet_encode_audio_spectral_fsq(ptr, len(pcm), 320, out_arr, 100))
             return [int(out_arr[i]) for i in range(n)]
         out_arr = (ctypes.c_uint32 * 50)()
-        n = int(self._lib.pulsenet_encode_audio_fsq(in_arr, len(pcm), 320, out_arr, 50))
+        n = int(self._lib.pulsenet_encode_audio_fsq(ptr, len(pcm), 320, out_arr, 50))
         return [int(out_arr[i]) for i in range(n)]
 
 
