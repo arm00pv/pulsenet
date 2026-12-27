@@ -77,9 +77,9 @@ priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError
         return
     }
 
-    print_line("PulseNet v0.2.0 (Blood Native) -- Multi-Head 1.58-bit Ternary Liquid-Delta Non-Transformer")?
-    print_line("==========================================================================================")?
-    print_line("  Architecture    : Tri-LDS v2 (d=${cfg.d_model}, L=${cfg.n_layers}, H=${cfg.n_heads}, params=${params}, O(1) state=${st_bytes}B, 0 KV cache)")?
+    print_line("PulseNet v0.3.0 (Blood Native) -- Multi-Head 1.58-bit Liquid-Delta + SwiGLU Non-Transformer")?
+    print_line("===============================================================================================")?
+    print_line("  Architecture    : Tri-LDS v3 (d=${cfg.d_model}, d_ff=${cfg.d_ff}, L=${cfg.n_layers}, H=${cfg.n_heads}, params=${params}, O(1) state=${st_bytes}B, 0 KV cache)")?
     print_line("  STE QAT + AdamW : ${rep.steps} epochs | STE ppl ${rep.initial_ppl} -> ${rep.final_ppl} | Deployed 1.58-bit ppl=${rep.ternary_ppl}")?
     print_line("  1.58-bit .pnet2 : FP32 ${fp32_bytes} B -> .pnet v2 ${blob.len()} B (BLAKE3 verified=${restored_ok})")?
     print_line("  FP32 STE Sample : 'PulseNet v2: ${fp32_gen}'")?
@@ -98,7 +98,7 @@ pub fn main() -> u8 {
                 print_usage()?
             } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
                 let abi = pulsenet.ffi.pulsenet_version_abi()
-                print_line("pulsenet 0.2.0 (abi=${abi}, Blood native Multi-Head 1.58-bit Liquid-Delta SSM)")?
+                print_line("pulsenet 0.3.0 (abi=${abi}, Blood native Tri-LDS v3 1.58-bit Liquid-Delta + SwiGLU)")?
             } else if cmd == "train" {
                 if args.len() < 2 {
                     print_line("Usage: pulsenet train <file> [--epochs 40] [--heads 4] [--out model.pnet]")?

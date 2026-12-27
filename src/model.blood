@@ -29,6 +29,8 @@ pub struct PulseConfig {
     pub d_model: u64 = 32
     pub n_layers: u64 = 2
     pub n_heads: u64 = 4
+    /// Optional 1.58-bit SwiGLU FFN hidden width (`0` = pure Liquid-Delta v2, `> 0` = Tri-LDS v3 with SwiGLU!).
+    pub d_ff: u64 = 64
     pub seed: u64 = 42
 }
 
@@ -37,26 +39,34 @@ pub fn PulseConfig.head_dim(cfg: PulseConfig) -> u64 {
     std.num.max(1u64, cfg.d_model / h)
 }
 
-/// Trainable FP32 master weights for one Multi-Head Liquid-Delta State-Space layer.
+/// Trainable FP32 master weights for one Multi-Head Liquid-Delta + SwiGLU layer (`Tri-LDS v3`).
 pub struct PulseLayer {
     pub d: u64
+    pub d_ff: u64
     pub w_k: Vec<f32>
     pub w_v: Vec<f32>
     pub w_q: Vec<f32>
     pub w_alpha: Vec<f32>
     pub w_beta: Vec<f32>
     pub w_out: Vec<f32>
+    pub w_gate: Vec<f32>
+    pub w_up: Vec<f32>
+    pub w_down: Vec<f32>
 }
 
-/// 1.58-bit Ternary quantized inference snapshot of one Multi-Head Liquid-Delta layer (16x smaller!).
+/// 1.58-bit Ternary quantized inference snapshot of one Multi-Head Liquid-Delta + SwiGLU layer (16x smaller!).
 pub struct TernaryLayer {
     pub d: u64
+    pub d_ff: u64
     pub w_k: pulsenet.bitlinear.TernaryMatrix
     pub w_v: pulsenet.bitlinear.TernaryMatrix
     pub w_q: pulsenet.bitlinear.TernaryMatrix
     pub w_alpha: pulsenet.bitlinear.TernaryMatrix
     pub w_beta: pulsenet.bitlinear.TernaryMatrix
     pub w_out: pulsenet.bitlinear.TernaryMatrix
+    pub w_gate: pulsenet.bitlinear.TernaryMatrix
+    pub w_up: pulsenet.bitlinear.TernaryMatrix
+    pub w_down: pulsenet.bitlinear.TernaryMatrix
 }
 
 /// Fixed O(1) Multi-Head Recurrent Fast-Weight State (`n_layers * n_heads * hd * hd` floats — 0 KV cache!).
@@ -147,20 +157,26 @@ priv fn make_zeros(n: u64) -> Vec<f32> {
 
 pub fn PulseModel.new(cfg: PulseConfig) -> PulseModel {
     let d = cfg.d_model
+    let dff = cfg.d_ff
     let v = cfg.vocab_size
     let s = pulsenet.bitlinear.safe_rsqrt(d.to_f32()) * 0.5f32
+    let s_ff = if dff > 0 { pulsenet.bitlinear.safe_rsqrt(dff.to_f32()) * 0.5f32 } else { s }
     let embed = make_matrix(cfg.seed, 101, v * d, s)
     let layers: Vec<PulseLayer> = Vec.with_capacity(cfg.n_layers)
     for l in 0..cfg.n_layers {
         let base = (l + 1) * 1000
         layers.push(PulseLayer {
             d
+            d_ff: dff
             w_k: make_matrix(cfg.seed, base + 1, d * d, s)
             w_v: make_matrix(cfg.seed, base + 2, d * d, s)
             w_q: make_matrix(cfg.seed, base + 3, d * d, s)
             w_alpha: make_matrix(cfg.seed, base + 4, d * d, s * 0.5f32)
             w_beta: make_matrix(cfg.seed, base + 5, d * d, s * 0.5f32)
             w_out: make_matrix(cfg.seed, base + 6, d * d, s)
+            w_gate: make_matrix(cfg.seed, base + 7, dff * d, s)
+            w_up: make_matrix(cfg.seed, base + 8, dff * d, s)
+            w_down: make_matrix(cfg.seed, base + 9, d * dff, s_ff)
         })
     }
     let lm_head = make_matrix(cfg.seed, 9001, v * d, s * 0.5f32)
@@ -179,27 +195,33 @@ pub fn PulseModel.new(cfg: PulseConfig) -> PulseModel {
 
 pub fn PulseModel.param_count(m: PulseModel) -> u64 {
     let d = m.cfg.d_model
+    let dff = m.cfg.d_ff
     let v = m.cfg.vocab_size
-    (v * d) + (m.cfg.n_layers * 6 * d * d) + (v * d) + v
+    (v * d) + (m.cfg.n_layers * (6 * d * d + 3 * d * dff)) + (v * d) + v
 }
 
 /// Export a quantized `TernaryPulseModel`:
-/// - All `n_layers * 6` recurrent projections -> 1.58-bit Ternary (`4 weights/byte`, 16x smaller!)
+/// - All `n_layers * 9` recurrent + SwiGLU projections -> 1.58-bit Ternary (`4 weights/byte`, 16x smaller!)
 /// - Output `lm_head` -> Symmetric per-row `int8` (`4x` smaller, preserves sharp token probabilities!)
 pub fn PulseModel.quantize_ternary(m: PulseModel) -> TernaryPulseModel {
     let d = m.cfg.d_model
+    let dff = m.cfg.d_ff
     let v = m.cfg.vocab_size
     let tlayers: Vec<TernaryLayer> = Vec.with_capacity(m.layers.len())
     for i in 0..m.layers.len() {
         let lay = m.layers[i]
         tlayers.push(TernaryLayer {
             d
+            d_ff: dff
             w_k: pulsenet.bitlinear.quantize_absmean_ternary(lay.w_k, d, d)
             w_v: pulsenet.bitlinear.quantize_absmean_ternary(lay.w_v, d, d)
             w_q: pulsenet.bitlinear.quantize_absmean_ternary(lay.w_q, d, d)
             w_alpha: pulsenet.bitlinear.quantize_absmean_ternary(lay.w_alpha, d, d)
             w_beta: pulsenet.bitlinear.quantize_absmean_ternary(lay.w_beta, d, d)
             w_out: pulsenet.bitlinear.quantize_absmean_ternary(lay.w_out, d, d)
+            w_gate: pulsenet.bitlinear.quantize_absmean_ternary(lay.w_gate, dff, d)
+            w_up: pulsenet.bitlinear.quantize_absmean_ternary(lay.w_up, dff, d)
+            w_down: pulsenet.bitlinear.quantize_absmean_ternary(lay.w_down, d, dff)
         })
     }
     let q_lm = pulsenet.bitlinear.quantize_int8_per_row(m.lm_head, v, d)
@@ -287,7 +309,19 @@ pub fn forward_step_with_hidden(
         let proj = if use_ste { pulsenet.bitlinear.ste_ternary_matvec(lay.w_out, d, d, read_y) } else { pulsenet.bitlinear.fp32_matvec(lay.w_out, d, d, read_y) }
         let next_h: Vec<f32> = Vec.with_capacity(d)
         for j in 0..d { next_h.push(h[j] + proj[j]) }
-        h = next_h
+        if lay.d_ff > 0 {
+            let fn_in = pulsenet.bitlinear.rmsnorm(next_h)
+            let g_vec = if use_ste { pulsenet.bitlinear.ste_ternary_matvec(lay.w_gate, lay.d_ff, d, fn_in) } else { pulsenet.bitlinear.fp32_matvec(lay.w_gate, lay.d_ff, d, fn_in) }
+            let u_vec = if use_ste { pulsenet.bitlinear.ste_ternary_matvec(lay.w_up, lay.d_ff, d, fn_in) } else { pulsenet.bitlinear.fp32_matvec(lay.w_up, lay.d_ff, d, fn_in) }
+            let swi: Vec<f32> = Vec.with_capacity(lay.d_ff)
+            for j in 0..lay.d_ff { swi.push(pulsenet.bitlinear.silu(g_vec[j]) * u_vec[j]) }
+            let down = if use_ste { pulsenet.bitlinear.ste_ternary_matvec(lay.w_down, d, lay.d_ff, swi) } else { pulsenet.bitlinear.fp32_matvec(lay.w_down, d, lay.d_ff, swi) }
+            let after_ff: Vec<f32> = Vec.with_capacity(d)
+            for j in 0..d { after_ff.push(next_h[j] + down[j]) }
+            h = after_ff
+        } else {
+            h = next_h
+        }
     }
     state.steps += 1
 
@@ -321,7 +355,19 @@ pub fn forward_step_ternary(
         let proj = pulsenet.bitlinear.bitlinear_matvec(lay.w_out, read_y)
         let next_h: Vec<f32> = Vec.with_capacity(d)
         for j in 0..d { next_h.push(h[j] + proj[j]) }
-        h = next_h
+        if lay.d_ff > 0 {
+            let fn_in = pulsenet.bitlinear.rmsnorm(next_h)
+            let g_vec = pulsenet.bitlinear.bitlinear_matvec(lay.w_gate, fn_in)
+            let u_vec = pulsenet.bitlinear.bitlinear_matvec(lay.w_up, fn_in)
+            let swi: Vec<f32> = Vec.with_capacity(lay.d_ff)
+            for j in 0..lay.d_ff { swi.push(pulsenet.bitlinear.silu(g_vec[j]) * u_vec[j]) }
+            let down = pulsenet.bitlinear.bitlinear_matvec(lay.w_down, swi)
+            let after_ff: Vec<f32> = Vec.with_capacity(d)
+            for j in 0..d { after_ff.push(next_h[j] + down[j]) }
+            h = after_ff
+        } else {
+            h = next_h
+        }
     }
     state.steps += 1
 
@@ -611,11 +657,12 @@ priv fn read_i8mat(raw: [u8], mut pos: u64, limit: u64) -> pulsenet.bitlinear.In
 pub fn serialize_pnet(qm: TernaryPulseModel) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(4096)
     out.push_bytes(b"PNET")
-    out.push_u32_le(2)
+    out.push_u32_le(3)
     out.push_u32_le(qm.cfg.vocab_size.to_u32())
     out.push_u32_le(qm.cfg.d_model.to_u32())
     out.push_u32_le(qm.cfg.n_layers.to_u32())
     out.push_u32_le(qm.cfg.n_heads.to_u32())
+    out.push_u32_le(qm.cfg.d_ff.to_u32())
     out.push_u32_le(qm.cfg.seed.to_u32())
     for i in 0..qm.embed.len() { push_f32_le(mut out, qm.embed[i]) }
     for li in 0..qm.layers.len() {
@@ -626,6 +673,11 @@ pub fn serialize_pnet(qm: TernaryPulseModel) -> std.bytes.Bytes {
         write_tmat(mut out, lay.w_alpha)
         write_tmat(mut out, lay.w_beta)
         write_tmat(mut out, lay.w_out)
+        if qm.cfg.d_ff > 0 {
+            write_tmat(mut out, lay.w_gate)
+            write_tmat(mut out, lay.w_up)
+            write_tmat(mut out, lay.w_down)
+        }
     }
     write_i8mat(mut out, qm.lm_head)
     for i in 0..qm.lm_bias.len() { push_f32_le(mut out, qm.lm_bias[i]) }
@@ -642,15 +694,28 @@ pub fn deserialize_pnet(raw: [u8]) -> TernaryPulseModel fails { PnetError } {
     for i in 0..32 {
         if raw[payload_len + i] != expected[i] { fail PnetError.ChecksumMismatch }
     }
-    if read_u32_le(raw, 4) != 2 { fail PnetError.UnsupportedVersion }
-    let cfg = PulseConfig {
-        vocab_size: read_u32_le(raw, 8).to_u64()
-        d_model: read_u32_le(raw, 12).to_u64()
-        n_layers: read_u32_le(raw, 16).to_u64()
-        n_heads: read_u32_le(raw, 20).to_u64()
-        seed: read_u32_le(raw, 24).to_u64()
+    let ver = read_u32_le(raw, 4)
+    if ver != 2 && ver != 3 { fail PnetError.UnsupportedVersion }
+    let cfg = if ver == 3 {
+        PulseConfig {
+            vocab_size: read_u32_le(raw, 8).to_u64()
+            d_model: read_u32_le(raw, 12).to_u64()
+            n_layers: read_u32_le(raw, 16).to_u64()
+            n_heads: read_u32_le(raw, 20).to_u64()
+            d_ff: read_u32_le(raw, 24).to_u64()
+            seed: read_u32_le(raw, 28).to_u64()
+        }
+    } else {
+        PulseConfig {
+            vocab_size: read_u32_le(raw, 8).to_u64()
+            d_model: read_u32_le(raw, 12).to_u64()
+            n_layers: read_u32_le(raw, 16).to_u64()
+            n_heads: read_u32_le(raw, 20).to_u64()
+            d_ff: 0
+            seed: read_u32_le(raw, 24).to_u64()
+        }
     }
-    let pos: u64 = 28
+    let pos: u64 = if ver == 3 { 32 } else { 28 }
     let emb_n = cfg.vocab_size * cfg.d_model
     if pos + emb_n * 4 > payload_len { fail PnetError.Truncated }
     let embed: Vec<f32> = Vec.with_capacity(emb_n)
@@ -659,6 +724,7 @@ pub fn deserialize_pnet(raw: [u8]) -> TernaryPulseModel fails { PnetError } {
         pos += 4
     }
     let layers: Vec<TernaryLayer> = Vec.with_capacity(cfg.n_layers)
+    let empty_tmat = pulsenet.bitlinear.TernaryMatrix { rows: 0, cols: 0, scale: 0.0f32, packed: [] }
     for _ in 0..cfg.n_layers {
         let w_k = read_tmat(raw, mut pos, payload_len)?
         let w_v = read_tmat(raw, mut pos, payload_len)?
@@ -666,8 +732,21 @@ pub fn deserialize_pnet(raw: [u8]) -> TernaryPulseModel fails { PnetError } {
         let w_alpha = read_tmat(raw, mut pos, payload_len)?
         let w_beta = read_tmat(raw, mut pos, payload_len)?
         let w_out = read_tmat(raw, mut pos, payload_len)?
-        layers.push(TernaryLayer { d: cfg.d_model, w_k, w_v, w_q, w_alpha, w_beta, w_out })
+        if cfg.d_ff > 0 {
+            let w_gate = read_tmat(raw, mut pos, payload_len)?
+            let w_up = read_tmat(raw, mut pos, payload_len)?
+            let w_down = read_tmat(raw, mut pos, payload_len)?
+            layers.push(TernaryLayer { d: cfg.d_model, d_ff: cfg.d_ff, w_k, w_v, w_q, w_alpha, w_beta, w_out, w_gate, w_up, w_down })
+        } else {
+            layers.push(TernaryLayer {
+                d: cfg.d_model, d_ff: 0, w_k, w_v, w_q, w_alpha, w_beta, w_out
+                w_gate: pulsenet.bitlinear.TernaryMatrix { rows: 0, cols: 0, scale: 0.0f32, packed: [] }
+                w_up: pulsenet.bitlinear.TernaryMatrix { rows: 0, cols: 0, scale: 0.0f32, packed: [] }
+                w_down: pulsenet.bitlinear.TernaryMatrix { rows: 0, cols: 0, scale: 0.0f32, packed: [] }
+            })
+        }
     }
+    let _ = empty_tmat
     let lm_head = read_i8mat(raw, mut pos, payload_len)?
     if pos + cfg.vocab_size * 4 > payload_len { fail PnetError.Truncated }
     let lm_bias: Vec<f32> = Vec.with_capacity(cfg.vocab_size)

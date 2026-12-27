@@ -1,11 +1,9 @@
 /*
- * PulseNet v0.2.0 (`Tri-LDS v2`) Zero-Dependency C11 Edge Runner
- * Targets ARMv8.0-A (Raspberry Pi 4 Cortex-A72, zero LSE atomics required),
- * x86-64, RISC-V, and embedded Linux — loads BLAKE3-signed `.pnet` v2 checkpoints
- * trained on AMD RX 9060 XT / NVIDIA CUDA / Blood CPU and executes multiplication-free
- * 1.58-bit BitLinear Multi-Head Liquid-Delta State-Space inference in O(1) RAM (0 KV cache)!
+ * PulseNet v0.3.0 (`Tri-LDS v3`) Zero-Dependency C11 Edge Runner
+ * Supports BOTH `.pnet v2` (Liquid-Delta) AND `.pnet v3` (Multi-Head Liquid-Delta + 1.58-bit SwiGLU FFN)
+ * + optional BloodTok `.btok` BPE vocabulary decoding (`--btok vocab.btok`)!
  *
- * Build on Raspberry Pi 4:
+ * Build on Raspberry Pi 4 (Cortex-A72 ARMv8.0-A):
  *   gcc -O3 -mcpu=cortex-a72 pulsenet_edge_runner.c -lm -o pulsenet-edge
  */
 
@@ -31,15 +29,23 @@ typedef struct {
 
 typedef struct {
     TernaryMatrix w_k, w_v, w_q, w_alpha, w_beta, w_out;
+    TernaryMatrix w_gate, w_up, w_down;
 } TernaryLayer;
 
 typedef struct {
-    uint32_t vocab_size, d_model, n_layers, n_heads, seed;
+    uint32_t vocab_size, d_model, n_layers, n_heads, d_ff, seed;
     float *embed;
     TernaryLayer *layers;
     Int8Matrix lm_head;
     float *lm_bias;
 } PulseModel;
+
+/* Lightweight BloodTok `.btok` token table for BPE decode on edge devices */
+typedef struct {
+    uint32_t vocab_size;
+    uint8_t **pieces;
+    uint32_t *lens;
+} BtokVocab;
 
 static uint32_t rd_u32(const uint8_t *b, size_t *p) {
     uint32_t v = (uint32_t)b[*p] | ((uint32_t)b[*p + 1] << 8) |
@@ -53,6 +59,56 @@ static float rd_f32(const uint8_t *b, size_t *p) {
     float f;
     memcpy(&f, &bits, 4);
     return f;
+}
+
+static int load_btok(const char *path, BtokVocab *v) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    fseek(fp, 0, SEEK_END);
+    long fsz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fsz < 48) { fclose(fp); return -2; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
+    if (fread(buf, 1, (size_t)fsz, fp) != (size_t)fsz) { free(buf); fclose(fp); return -3; }
+    fclose(fp);
+    if (memcmp(buf, "BTOK", 4) != 0) { free(buf); return -4; }
+    size_t pos = 4;
+    uint32_t ver = rd_u32(buf, &pos);
+    if (ver != 1) { free(buf); return -5; }
+    uint32_t nlen = rd_u32(buf, &pos);
+    pos += nlen;
+    uint32_t mcount = rd_u32(buf, &pos);
+    uint32_t cap = 256 + mcount + 64;
+    v->pieces = (uint8_t **)calloc(cap, sizeof(uint8_t *));
+    v->lens = (uint32_t *)calloc(cap, sizeof(uint32_t));
+    for (uint32_t b = 0; b < 256; b++) {
+        v->pieces[b] = (uint8_t *)malloc(1);
+        v->pieces[b][0] = (uint8_t)b;
+        v->lens[b] = 1;
+    }
+    uint32_t cur = 256;
+    for (uint32_t i = 0; i < mcount; i++) {
+        uint32_t l = rd_u32(buf, &pos);
+        uint32_t r = rd_u32(buf, &pos);
+        uint32_t tot = v->lens[l] + v->lens[r];
+        v->pieces[cur] = (uint8_t *)malloc(tot);
+        memcpy(v->pieces[cur], v->pieces[l], v->lens[l]);
+        memcpy(v->pieces[cur] + v->lens[l], v->pieces[r], v->lens[r]);
+        v->lens[cur] = tot;
+        cur++;
+    }
+    uint32_t scount = rd_u32(buf, &pos);
+    for (uint32_t i = 0; i < scount && cur < cap; i++) {
+        uint32_t sl = rd_u32(buf, &pos);
+        v->pieces[cur] = (uint8_t *)malloc(sl);
+        memcpy(v->pieces[cur], buf + pos, sl);
+        v->lens[cur] = sl;
+        pos += sl;
+        cur++;
+    }
+    v->vocab_size = cur;
+    free(buf);
+    return 0;
 }
 
 static TernaryMatrix rd_tmat(const uint8_t *b, size_t *p) {
@@ -80,7 +136,7 @@ static Int8Matrix rd_i8mat(const uint8_t *b, size_t *p) {
     return m;
 }
 
-static int load_pnet_v2(const char *path, PulseModel *m) {
+static int load_pnet(const char *path, PulseModel *m) {
     FILE *fp = fopen(path, "rb");
     if (!fp) return -1;
     fseek(fp, 0, SEEK_END);
@@ -94,11 +150,12 @@ static int load_pnet_v2(const char *path, PulseModel *m) {
     if (memcmp(buf, "PNET", 4) != 0) { free(buf); return -4; }
     size_t pos = 4;
     uint32_t ver = rd_u32(buf, &pos);
-    if (ver != 2) { free(buf); return -5; }
+    if (ver != 2 && ver != 3) { free(buf); return -5; }
     m->vocab_size = rd_u32(buf, &pos);
     m->d_model = rd_u32(buf, &pos);
     m->n_layers = rd_u32(buf, &pos);
     m->n_heads = rd_u32(buf, &pos);
+    m->d_ff = (ver == 3) ? rd_u32(buf, &pos) : 0;
     m->seed = rd_u32(buf, &pos);
 
     size_t emb_n = (size_t)m->vocab_size * m->d_model;
@@ -113,6 +170,11 @@ static int load_pnet_v2(const char *path, PulseModel *m) {
         m->layers[l].w_alpha = rd_tmat(buf, &pos);
         m->layers[l].w_beta = rd_tmat(buf, &pos);
         m->layers[l].w_out = rd_tmat(buf, &pos);
+        if (m->d_ff > 0) {
+            m->layers[l].w_gate = rd_tmat(buf, &pos);
+            m->layers[l].w_up = rd_tmat(buf, &pos);
+            m->layers[l].w_down = rd_tmat(buf, &pos);
+        }
     }
     m->lm_head = rd_i8mat(buf, &pos);
     m->lm_bias = (float *)malloc((size_t)m->vocab_size * sizeof(float));
@@ -159,20 +221,22 @@ static void int8_matvec(const Int8Matrix *m, const float *x, float *out) {
     }
 }
 
-static uint32_t forward_step(const PulseModel *m, float *state, uint32_t tok, float *logits) {
-    uint32_t d = m->d_model, H = m->n_heads, hd = d / H;
+static uint32_t forward_step(const PulseModel *m, float *state, uint32_t tok, float *logits, float *scratch) {
+    uint32_t d = m->d_model, H = m->n_heads, hd = d / H, dff = m->d_ff;
     float inv_norm = 1.0f / ((float)hd + 1.0f);
-    float *h = (float *)alloca(d * sizeof(float));
-    float *xn = (float *)alloca(d * sizeof(float));
-    float *k_raw = (float *)alloca(d * sizeof(float));
-    float *k = (float *)alloca(d * sizeof(float));
-    float *v = (float *)alloca(d * sizeof(float));
-    float *q_raw = (float *)alloca(d * sizeof(float));
-    float *q = (float *)alloca(d * sizeof(float));
-    float *a_raw = (float *)alloca(d * sizeof(float));
-    float *b_raw = (float *)alloca(d * sizeof(float));
-    float *read_y = (float *)alloca(d * sizeof(float));
-    float *proj = (float *)alloca(d * sizeof(float));
+    float *h = scratch;
+    float *xn = h + d;
+    float *k_raw = xn + d;
+    float *k = k_raw + d;
+    float *v = k + d;
+    float *q_raw = v + d;
+    float *q = q_raw + d;
+    float *a_raw = q + d;
+    float *b_raw = a_raw + d;
+    float *read_y = b_raw + d;
+    float *proj = read_y + d;
+    float *g_vec = proj + d;
+    float *u_vec = g_vec + (dff > 0 ? dff : 1);
 
     memcpy(h, m->embed + (size_t)(tok % m->vocab_size) * d, d * sizeof(float));
     for (uint32_t l = 0; l < m->n_layers; l++) {
@@ -211,6 +275,16 @@ static uint32_t forward_step(const PulseModel *m, float *state, uint32_t tok, fl
         }
         bitlinear_matvec(&lay->w_out, read_y, proj);
         for (uint32_t j = 0; j < d; j++) h[j] += proj[j];
+
+        /* 1.58-bit BitLinear SwiGLU Feed-Forward Block (Tri-LDS v3) */
+        if (dff > 0) {
+            rmsnorm(h, xn, d);
+            bitlinear_matvec(&lay->w_gate, xn, g_vec);
+            bitlinear_matvec(&lay->w_up, xn, u_vec);
+            for (uint32_t j = 0; j < dff; j++) g_vec[j] = (g_vec[j] * sigmoidf(g_vec[j])) * u_vec[j];
+            bitlinear_matvec(&lay->w_down, g_vec, proj);
+            for (uint32_t j = 0; j < d; j++) h[j] += proj[j];
+        }
     }
     rmsnorm(h, xn, d);
     int8_matvec(&m->lm_head, xn, logits);
@@ -225,37 +299,51 @@ static uint32_t forward_step(const PulseModel *m, float *state, uint32_t tok, fl
 
 int main(int argc, char **argv) {
     if (argc < 3) {
-        fprintf(stderr, "Usage: %s <model.pnet> <prompt> [max_tokens]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <model.pnet> <prompt> [max_tokens] [--btok vocab.btok]\n", argv[0]);
         return 1;
     }
     PulseModel m;
-    if (load_pnet_v2(argv[1], &m) != 0) {
-        fprintf(stderr, "Failed to load .pnet v2 checkpoint: %s\n", argv[1]);
+    if (load_pnet(argv[1], &m) != 0) {
+        fprintf(stderr, "Failed to load .pnet checkpoint: %s\n", argv[1]);
         return 2;
     }
     const char *prompt = argv[2];
     int max_tok = argc >= 4 ? atoi(argv[3]) : 96;
+    BtokVocab btok = {0};
+    int has_btok = 0;
+    for (int i = 3; i < argc - 1; i++) {
+        if (strcmp(argv[i], "--btok") == 0) {
+            if (load_btok(argv[i + 1], &btok) == 0) has_btok = 1;
+        }
+    }
+
     size_t state_n = (size_t)m.n_layers * m.n_heads * (m.d_model / m.n_heads) * (m.d_model / m.n_heads);
     float *state = (float *)calloc(state_n, sizeof(float));
     float *logits = (float *)malloc((size_t)m.vocab_size * sizeof(float));
+    float *scratch = (float *)malloc((size_t)(12 * m.d_model + 2 * (m.d_ff > 0 ? m.d_ff : 1)) * sizeof(float));
 
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     uint32_t next_tok = 0;
     size_t plen = strlen(prompt);
-    for (size_t i = 0; i < plen; i++) next_tok = forward_step(&m, state, (uint8_t)prompt[i], logits);
+    for (size_t i = 0; i < plen; i++) next_tok = forward_step(&m, state, (uint8_t)prompt[i], logits, scratch);
 
     printf("%s", prompt);
     for (int i = 0; i < max_tok; i++) {
-        if (next_tok >= 9 && next_tok <= 126) putchar((int)next_tok);
-        next_tok = forward_step(&m, state, next_tok, logits);
+        if (has_btok && next_tok < btok.vocab_size) {
+            fwrite(btok.pieces[next_tok], 1, btok.lens[next_tok], stdout);
+        } else if (next_tok >= 9 && next_tok <= 126) {
+            putchar((int)next_tok);
+        }
+        next_tok = forward_step(&m, state, next_tok, logits, scratch);
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
     double tps = (double)(plen + (size_t)max_tok) / (ms / 1000.0);
-    printf("\n\n[PulseNet Edge C11] d=%u L=%u H=%u | O(1) state=%zu B (0 KV cache) | %.1f ms (%.1f tok/s)\n",
-           m.d_model, m.n_layers, m.n_heads, state_n * sizeof(float), ms, tps);
+    printf("\n\n[PulseNet Edge C11 v0.3.0] d=%u L=%u H=%u d_ff=%u | O(1) state=%zu B (0 KV cache) | %.1f ms (%.1f tok/s)\n",
+           m.d_model, m.n_layers, m.n_heads, m.d_ff, state_n * sizeof(float), ms, tps);
     free(state);
     free(logits);
+    free(scratch);
     return 0;
 }
