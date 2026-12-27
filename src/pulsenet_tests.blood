@@ -69,13 +69,13 @@ test "server: Neural Lab HTTP endpoints (/health, /stats, /v1/train, /v1/generat
         mut srv,
         "POST",
         "/v1/draft",
-        "{\"tokens\":[104,101,108],\"k\":5,\"ternary\":true}",
+        "{\"prompt\":\"hello \",\"k\":5,\"ternary\":true}",
     )
-    assert dr.status == 200 && dr.body.contains("\"draft_tokens\":[")
+    assert dr.status == 200 && dr.body.contains("\"draft_tokens\":[") && dr.body.contains("\"draft_text\":")
 }
 
 test "ffi: zero-Unsafe C-ABI exports match BitLinear ternary ops and BLAKE3 signing" {
-    assert pulsenet.ffi.pulsenet_version_abi() == 600
+    assert pulsenet.ffi.pulsenet_version_abi() == 700
     assert pulsenet.ffi.pulsenet_state_bytes(2, 32, 4) == 2048
     let trits: Vec<i8> = [1i8, -1i8, 0i8, 1i8]
     let packed: Vec<u8> = [0u8, 0u8]
@@ -352,5 +352,34 @@ test "verify: property proof that saved/reloaded .pstate produces bit-exact cont
         let Some(st_reloaded) = (try pulsenet.model.deserialize_pstate(blob.view_of())).ok() else { return false }
         let l_resumed = pulsenet.model.forward_step_ternary(qm, mut st_reloaded, t3)
         l_full == l_resumed
+    }
+}
+
+test "verify: property proof of BloodTok .btok v1 lossless BPE roundtrip & BLAKE3 tamper rejection (100 trials)" {
+    let v = pulsenet.btok.BpeVocab.new_base("pulse-code-test")
+    let _ = v.add_merge(112u32, 117u32) // "pu"
+    let _ = v.add_merge(256u32, 98u32)  // "pub"
+    let _ = v.add_merge(102u32, 110u32) // "fn"
+    let blob = pulsenet.btok.serialize_btok(v)
+    let bv = blob.view_of()
+    verify.property(seed: 6012, trials: 100) { mut t =>
+        let Some(restored) = (try pulsenet.btok.deserialize_btok(bv)).ok() else { return false }
+        let n = t.uint_span(2, 24)
+        let s = std.bytes.Bytes.with_capacity(n)
+        for _ in 0..n {
+            s.push_byte(t.uint_span(97, 122).to_u8())
+        }
+        let txt = s.to_str() ?? "pub fn"
+        let ids = pulsenet.btok.encode_bpe(restored, txt)
+        let back = pulsenet.btok.decode_bpe(restored, ids)
+        if back != txt { return false }
+
+        let flip_idx = t.uint_span(4, bv.len() - 1)
+        let bad = std.bytes.Bytes.with_capacity(bv.len())
+        for i in 0..bv.len() {
+            if i == flip_idx { bad.push_byte(bv[i] ^ 1) } else { bad.push_byte(bv[i]) }
+        }
+        let err = try pulsenet.btok.deserialize_btok(bad.view_of())
+        err is .Err(pulsenet.btok.BtokError.ChecksumMismatch)
     }
 }

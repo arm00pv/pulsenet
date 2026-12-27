@@ -136,6 +136,10 @@ priv fn run_codec_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.I
     let demo_nc = pulsenet.codec.NeuralFsqCodec.new_seeded(1, 16, 32, 42)
     let pcodec_blob = pulsenet.codec.serialize_pcodec(demo_nc)
     let pcodec_ok = (try pulsenet.codec.deserialize_pcodec(pcodec_blob.view_of())).is_ok()
+    let demo_bpe = pulsenet.btok.BpeVocab.new_base("pulse-demo")
+    let btok_blob = pulsenet.btok.serialize_btok(demo_bpe)
+    let btok_ok = (try pulsenet.btok.deserialize_btok(btok_blob.view_of())).is_ok()
+    let _ = btok_ok
 
     if as_json {
         print_line("{\"engine\":\"pulsenet-codec\",\"version\":\"0.5.0\",\"vocab_size\":${pulsenet.codec.MULTIMODAL_VOCAB_SIZE},\"vision_pixels\":${frame0.len()},\"vision_tokens\":${img_tok0.len()},\"vision_recon_bytes\":${recon_img.len()},\"rgb_bytes\":${rgb_img.len()},\"rgb_tokens\":${rgb_tok.len()},\"rgb_recon_bytes\":${recon_rgb.len()},\"video_delta_tokens\":${vid_delta.len()},\"video_skipped_patches\":${vid_st.skipped_patches},\"audio_samples\":${aud_st.raw_samples},\"audio_tokens\":${aud_st.token_count},\"audio_recon_samples\":${recon_aud.len()},\"multimodal_stream_tokens\":${mm_stream.len()},\"pcodec_bytes\":${pcodec_blob.len()},\"pcodec_verified\":${pcodec_ok}}")?
@@ -212,7 +216,7 @@ pub fn main() -> u8 {
                 print_usage()?
             } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
                 let abi = pulsenet.ffi.pulsenet_version_abi()
-                print_line("pulsenet 0.6.0 (abi=${abi}, Blood native Hybrid Tri-LDS + Learned .pcodec + Persistent .pstate)")?
+                print_line("pulsenet 0.7.0 (abi=${abi}, Blood native BloodTok BPE + Hybrid Tri-LDS + Learned .pcodec + Persistent .pstate)")?
             } else if cmd == "codec-bench" {
                 run_codec_bench(as_json)?
             } else if cmd == "codec-eval" {
@@ -276,6 +280,7 @@ pub fn main() -> u8 {
                 }
             } else if cmd == "generate" {
                 let model_path = "model.pnet"
+                let tok_path = ""
                 let prompt = "PulseNet"
                 let max_tok: u64 = 48
                 let state_in = ""
@@ -284,6 +289,9 @@ pub fn main() -> u8 {
                 while i < args.len() {
                     if args[i] == "--model" && i + 1 < args.len() {
                         model_path = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--tokenizer" && i + 1 < args.len() {
+                        tok_path = args[i + 1].clone()
                         i += 2
                     } else if args[i] == "--prompt" && i + 1 < args.len() {
                         prompt = args[i + 1].clone()
@@ -303,6 +311,11 @@ pub fn main() -> u8 {
                 }
                 match try pulsenet.model.load_pnet_file(model_path) {
                     .Ok(qm) => {
+                        let vocab_opt: Option<pulsenet.btok.BpeVocab> = if !tok_path.is_empty() {
+                            (try pulsenet.btok.load_btok_file(tok_path)).ok()
+                        } else {
+                            .None
+                        }
                         let st = if !state_in.is_empty() {
                             match try pulsenet.model.load_pstate_file(state_in) {
                                 .Ok(loaded_st) => loaded_st
@@ -311,12 +324,19 @@ pub fn main() -> u8 {
                         } else {
                             pulsenet.model.PulseState.new(qm.cfg)
                         }
-                        let pids = pulsenet.model.bytes_to_ids(prompt)
+                        let pids = match vocab_opt {
+                            .Some(v) => pulsenet.btok.encode_bpe(v, prompt)
+                            .None => pulsenet.model.bytes_to_ids(prompt)
+                        }
                         let gen = pulsenet.model.generate_ternary_with_state(qm, mut st, pids, max_tok)
                         if !state_out.is_empty() {
                             let _ = pulsenet.model.save_pstate_file(st, state_out)?
                         }
-                        print_line("${prompt}${pulsenet.model.ids_to_text(gen)}")?
+                        let gen_txt = match vocab_opt {
+                            .Some(v) => pulsenet.btok.decode_bpe(v, gen)
+                            .None => pulsenet.model.ids_to_text(gen)
+                        }
+                        print_line("${prompt}${gen_txt}")?
                     }
                     .Err(_) => {
                         print_line("pulsenet: failed to load verified .pnet checkpoint `${model_path}`")?
@@ -328,10 +348,18 @@ pub fn main() -> u8 {
                 let d_model: u64 = 32
                 let n_layers: u64 = 2
                 let n_heads: u64 = 4
+                let model_path = ""
+                let tok_path = ""
                 let i: u64 = 1
                 while i < args.len() {
                     if args[i] == "--port" && i + 1 < args.len() {
                         port = (std.num.parse_u64(args[i + 1]) ?? 8795).to_u16()
+                        i += 2
+                    } else if args[i] == "--model" && i + 1 < args.len() {
+                        model_path = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--tokenizer" && i + 1 < args.len() {
+                        tok_path = args[i + 1].clone()
                         i += 2
                     } else if args[i] == "--d-model" && i + 1 < args.len() {
                         d_model = std.num.max(8u64, std.num.parse_u64(args[i + 1]) ?? 32)
@@ -346,9 +374,27 @@ pub fn main() -> u8 {
                         i += 1
                     }
                 }
-                let cfg = pulsenet.model.PulseConfig { vocab_size: 128, d_model, n_layers, n_heads, seed: 42 }
-                let srv = pulsenet.server.PulseServer.new(cfg)
-                pulsenet.server.serve_http(mut srv, port)?
+                let vocab_opt: Option<pulsenet.btok.BpeVocab> = if !tok_path.is_empty() {
+                    (try pulsenet.btok.load_btok_file(tok_path)).ok()
+                } else {
+                    .None
+                }
+                if !model_path.is_empty() {
+                    match try pulsenet.model.load_pnet_file(model_path) {
+                        .Ok(qm) => {
+                            let srv = pulsenet.server.PulseServer.from_pnet(move qm, move vocab_opt, model_path)
+                            pulsenet.server.serve_http(mut srv, port)?
+                        }
+                        .Err(_) => {
+                            print_line("pulsenet: failed to load verified .pnet checkpoint `${model_path}`")?
+                            exit_code = 1
+                        }
+                    }
+                } else {
+                    let cfg = pulsenet.model.PulseConfig { vocab_size: 128, d_model, n_layers, n_heads, seed: 42 }
+                    let srv = pulsenet.server.PulseServer.new(cfg)
+                    pulsenet.server.serve_http(mut srv, port)?
+                }
             } else {
                 run_bench(as_json)?
             }

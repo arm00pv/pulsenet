@@ -1,0 +1,191 @@
+namespace pulsenet.btok
+
+// Zero-Dependency Native Blood `.btok` v1 Subword BPE Loader, Encoder & Decoder (BloodTok-compatible!).
+// Verifies the exact 32-byte BLAKE3-256 trailer written by `bloodtok train`, guaranteeing 100% lossless
+// byte-level subword roundtrip (`decode(encode(x)) == x`) so `PulseNet` & `BloodTok` share one vocab!
+
+@derive(Copy, Eq, Show)
+pub enum BtokError {
+    BadMagic
+    UnsupportedVersion
+    Truncated
+    ChecksumMismatch
+    IoFailed
+}
+
+pub struct BpeVocab {
+    pub name: str
+    pub token_bytes: Vec<Vec<u8>>
+    pub merges: Map<u64, u32>
+    pub merge_list: Vec<(u32, u32, u32)>
+}
+
+pub fn pair_key(left: u32, right: u32) -> u64 {
+    (left.to_u64() << 32) | right.to_u64()
+}
+
+pub fn BpeVocab.new_base(name: str) -> BpeVocab {
+    let token_bytes: Vec<Vec<u8>> = Vec.with_capacity(512)
+    for b in 0u64..256u64 {
+        let one: Vec<u8> = [b.to_u8()]
+        token_bytes.push(one)
+    }
+    BpeVocab { name: name.clone(), token_bytes, merges: Map.new(), merge_list: [] }
+}
+
+pub fn BpeVocab.vocab_size(v: BpeVocab) -> u64 {
+    v.token_bytes.len()
+}
+
+pub fn BpeVocab.add_merge(mut v: BpeVocab, left: u32, right: u32) -> Option<u32> {
+    let lu = left.to_u64()
+    let ru = right.to_u64()
+    if lu >= v.token_bytes.len() || ru >= v.token_bytes.len() { return .None }
+    let pk = pair_key(left, right)
+    if v.merges.get_cloned(pk) is .Some(ex) { return .Some(ex) }
+    let nid = v.token_bytes.len().to_u32()
+    let lb = v.token_bytes[lu]
+    let rb = v.token_bytes[ru]
+    let comb: Vec<u8> = Vec.with_capacity(lb.len() + rb.len())
+    for i in 0..lb.len() { comb.push(lb[i]) }
+    for i in 0..rb.len() { comb.push(rb[i]) }
+    v.token_bytes.push(comb)
+    v.merges.insert(pk, nid)
+    v.merge_list.push((left, right, nid))
+    .Some(nid)
+}
+
+/// Apply greedy lowest-rank-first BPE merges over a UTF-8 string (100% lossless byte-level fallback).
+pub fn encode_bpe(v: BpeVocab, text: str) -> Vec<u32> {
+    let raw = std.bytes.of_str(text)
+    let rv = raw.view_of()
+    let ids: Vec<u32> = Vec.with_capacity(rv.len())
+    for i in 0..rv.len() { ids.push(rv[i].to_u32()) }
+    if ids.len() < 2 || v.merges.is_empty() { return ids }
+
+    loop {
+        if ids.len() < 2 { break }
+        let best_rank: u32 = 0xFFFF_FFFFu32
+        let best_left: u32 = 0
+        let best_right: u32 = 0
+        for i in 0..(ids.len() - 1) {
+            if v.merges.get_cloned(pair_key(ids[i], ids[i + 1])) is .Some(rank) {
+                if rank < best_rank {
+                    best_rank = rank
+                    best_left = ids[i]
+                    best_right = ids[i + 1]
+                }
+            }
+        }
+        if best_rank == 0xFFFF_FFFFu32 { break }
+        let next: Vec<u32> = Vec.with_capacity(ids.len())
+        let i: u64 = 0
+        while i < ids.len() {
+            if i + 1 < ids.len() && ids[i] == best_left && ids[i + 1] == best_right {
+                next.push(best_rank)
+                i += 2
+            } else {
+                next.push(ids[i])
+                i += 1
+            }
+        }
+        ids = next
+    }
+    ids
+}
+
+/// Decode BPE token IDs back into exact UTF-8 bytes/string (O(N), zero loss).
+pub fn decode_bpe(v: BpeVocab, ids: [u32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(ids.len() * 4 + 16)
+    for i in 0..ids.len() {
+        let id = ids[i].to_u64()
+        if id < v.token_bytes.len() {
+            let tb = v.token_bytes[id]
+            for j in 0..tb.len() { out.push_byte(tb[j]) }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn read_u32_le(v: [u8], pos: u64) -> u32 {
+    v[pos].to_u32()
+        | (v[pos + 1].to_u32() << 8)
+        | (v[pos + 2].to_u32() << 16)
+        | (v[pos + 3].to_u32() << 24)
+}
+
+pub fn serialize_btok(v: BpeVocab) -> std.bytes.Bytes {
+    let name_raw = std.bytes.of_str(v.name)
+    let out = std.bytes.Bytes.with_capacity(64 + name_raw.len() + v.merge_list.len() * 8)
+    out.push_bytes(b"BTOK")
+    out.push_u32_le(1)
+    out.push_u32_le(name_raw.len().to_u32())
+    out.push_bytes(name_raw.view_of())
+    out.push_u32_le(v.merge_list.len().to_u32())
+    for i in 0..v.merge_list.len() {
+        let m = v.merge_list[i]
+        out.push_u32_le(m.0)
+        out.push_u32_le(m.1)
+    }
+    out.push_u32_le(0)
+    let digest = std.hash.blake3(out.view_of())
+    for i in 0..32 { out.push_byte(digest[i]) }
+    out
+}
+
+/// Deserialize and cryptographically verify a BloodTok `.btok` v1 binary vocabulary.
+pub fn deserialize_btok(raw: [u8]) -> BpeVocab fails { BtokError } {
+    if raw.len() < 48 { fail BtokError.Truncated }
+    if raw[0] != 'B' || raw[1] != 'T' || raw[2] != 'O' || raw[3] != 'K' {
+        fail BtokError.BadMagic
+    }
+    let payload_len = raw.len() - 32
+    let expected = std.hash.blake3(raw[0..payload_len])
+    for i in 0..32 {
+        if raw[payload_len + i] != expected[i] { fail BtokError.ChecksumMismatch }
+    }
+    if read_u32_le(raw, 4) != 1 { fail BtokError.UnsupportedVersion }
+    let pos: u64 = 8
+    if pos + 4 > payload_len { fail BtokError.Truncated }
+    let name_len = read_u32_le(raw, pos).to_u64()
+    pos += 4
+    if pos + name_len > payload_len { fail BtokError.Truncated }
+    let nb = std.bytes.Bytes.with_capacity(name_len)
+    nb.push_bytes(raw[pos..(pos + name_len)])
+    let name = nb.to_str() ?? "bloodtok"
+    pos += name_len
+
+    let v = BpeVocab.new_base(name)
+    if pos + 4 > payload_len { fail BtokError.Truncated }
+    let mcount = read_u32_le(raw, pos).to_u64()
+    pos += 4
+    if pos + mcount * 8 > payload_len { fail BtokError.Truncated }
+    for _i in 0..mcount {
+        let l = read_u32_le(raw, pos)
+        let r = read_u32_le(raw, pos + 4)
+        pos += 8
+        let _ = v.add_merge(l, r)
+    }
+    if pos + 4 <= payload_len {
+        let scount = read_u32_le(raw, pos).to_u64()
+        pos += 4
+        for _i in 0..scount {
+            if pos + 4 > payload_len { fail BtokError.Truncated }
+            let slen = read_u32_le(raw, pos).to_u64()
+            pos += 4
+            if pos + slen > payload_len { fail BtokError.Truncated }
+            let sb: Vec<u8> = Vec.with_capacity(slen)
+            for k in 0..slen { sb.push(raw[pos + k]) }
+            pos += slen
+            v.token_bytes.push(sb)
+        }
+    }
+    v
+}
+
+pub fn load_btok_file(path: str) -> BpeVocab needs { std.sys.Fs } fails { BtokError } {
+    let raw_vec = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail BtokError.IoFailed
+    }
+    deserialize_btok(raw_vec)?
+}
