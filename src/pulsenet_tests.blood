@@ -43,8 +43,10 @@ test "model: Multi-Head STE QAT + AdamW converges WITH deployed 1.58-bit ternary
 test "server: Neural Lab HTTP endpoints (/health, /stats, /v1/train, /v1/generate, /v1/draft, /ui)" {
     let cfg = pulsenet.model.PulseConfig { vocab_size: 128, d_model: 16, n_layers: 1, n_heads: 4, seed: 11 }
     let srv = pulsenet.server.PulseServer.new(cfg)
-    assert pulsenet.server.handle_request(mut srv, "GET", "/health", "").body.contains("Tri-LDS-v4-Multimodal-1.58bit")
+    assert pulsenet.server.handle_request(mut srv, "GET", "/health", "").body.contains("Tri-LDS-v5-Hybrid-1.58bit")
     assert pulsenet.server.handle_request(mut srv, "POST", "/v1/codec/bench", "").body.contains("\"rgb_compression\":\"192x\"")
+    assert pulsenet.server.handle_request(mut srv, "GET", "/v1/state/info", "").body.contains("\"format\":\"PSTATE01\"")
+    assert pulsenet.server.handle_request(mut srv, "POST", "/v1/state/reset", "").body.contains("\"reset\":true")
     assert pulsenet.server.handle_request(mut srv, "GET", "/ui", "").body.contains("PulseNet")
 
     let tr = pulsenet.server.handle_request(
@@ -73,7 +75,7 @@ test "server: Neural Lab HTTP endpoints (/health, /stats, /v1/train, /v1/generat
 }
 
 test "ffi: zero-Unsafe C-ABI exports match BitLinear ternary ops and BLAKE3 signing" {
-    assert pulsenet.ffi.pulsenet_version_abi() == 500
+    assert pulsenet.ffi.pulsenet_version_abi() == 600
     assert pulsenet.ffi.pulsenet_state_bytes(2, 32, 4) == 2048
     let trits: Vec<i8> = [1i8, -1i8, 0i8, 1i8]
     let packed: Vec<u8> = [0u8, 0u8]
@@ -301,5 +303,54 @@ test "verify: property proof that RGB YCbCr FSQ tokens stay strictly in Vision b
         for _ in 0..48 { rgb.push(t.uint_span(0, 255).to_u8()) }
         let toks = pulsenet.codec.encode_rgb_image_patches(rgb, 4, 4, 4)
         toks.len() == 1 && toks[0] >= 256 && toks[0] < 1256
+    }
+}
+
+test "verify: property proof of .pstate v1 BLAKE3 roundtrip & single-bit tamper rejection (100 trials)" {
+    let cfg = pulsenet.model.PulseConfig { vocab_size: 32, d_model: 16, n_layers: 2, n_heads: 4, seed: 41 }
+    let qm = pulsenet.model.PulseModel.new(cfg).quantize_ternary()
+    verify.property(seed: 6010, trials: 100) { mut t =>
+        let st = pulsenet.model.PulseState.new(cfg)
+        let n = t.uint_span(1, 8)
+        for _ in 0..n {
+            let _ = pulsenet.model.forward_step_ternary(qm, mut st, t.uint_span(0, 31).to_u32())
+        }
+        let blob = pulsenet.model.serialize_pstate(st)
+        let bv = blob.view_of()
+        let Some(restored) = (try pulsenet.model.deserialize_pstate(bv)).ok() else { return false }
+        if restored.steps != st.steps || restored.mem != st.mem { return false }
+
+        let flip_idx = t.uint_span(8, bv.len() - 1)
+        let bad = std.bytes.Bytes.with_capacity(bv.len())
+        for i in 0..bv.len() {
+            if i == flip_idx { bad.push_byte(bv[i] ^ 1) } else { bad.push_byte(bv[i]) }
+        }
+        let err = try pulsenet.model.deserialize_pstate(bad.view_of())
+        err is .Err(pulsenet.model.PnetError.ChecksumMismatch)
+    }
+}
+
+test "verify: property proof that saved/reloaded .pstate produces bit-exact continuation logits (100 trials)" {
+    let cfg = pulsenet.model.PulseConfig { vocab_size: 32, d_model: 16, n_layers: 1, n_heads: 2, seed: 88 }
+    let qm = pulsenet.model.PulseModel.new(cfg).quantize_ternary()
+    verify.property(seed: 6011, trials: 100) { mut t =>
+        let t1 = t.uint_span(0, 31).to_u32()
+        let t2 = t.uint_span(0, 31).to_u32()
+        let t3 = t.uint_span(0, 31).to_u32()
+
+        // Unbroken stream
+        let st_full = pulsenet.model.PulseState.new(cfg)
+        let _ = pulsenet.model.forward_step_ternary(qm, mut st_full, t1)
+        let _ = pulsenet.model.forward_step_ternary(qm, mut st_full, t2)
+        let l_full = pulsenet.model.forward_step_ternary(qm, mut st_full, t3)
+
+        // Interrupted stream saved to BLAKE3 .pstate & reloaded!
+        let st_part = pulsenet.model.PulseState.new(cfg)
+        let _ = pulsenet.model.forward_step_ternary(qm, mut st_part, t1)
+        let _ = pulsenet.model.forward_step_ternary(qm, mut st_part, t2)
+        let blob = pulsenet.model.serialize_pstate(st_part)
+        let Some(st_reloaded) = (try pulsenet.model.deserialize_pstate(blob.view_of())).ok() else { return false }
+        let l_resumed = pulsenet.model.forward_step_ternary(qm, mut st_reloaded, t3)
+        l_full == l_resumed
     }
 }

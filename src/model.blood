@@ -549,6 +549,17 @@ pub fn generate_fp32(m: PulseModel, prompt_ids: [u32], max_new_tokens: u64) -> V
 
 pub fn generate_ternary(qm: TernaryPulseModel, prompt_ids: [u32], max_new_tokens: u64) -> Vec<u32> {
     let st = PulseState.new(qm.cfg)
+    generate_ternary_with_state(qm, mut st, prompt_ids, max_new_tokens)
+}
+
+/// Generate tokens using an existing persistent `PulseState` (`O(1)` fast-weight online memory),
+/// updating `st` in-place so the model remembers new context across calls & `.pstate` restarts!
+pub fn generate_ternary_with_state(
+    qm: TernaryPulseModel,
+    mut st: PulseState,
+    prompt_ids: [u32],
+    max_new_tokens: u64,
+) -> Vec<u32> {
     let out: Vec<u32> = Vec.with_capacity(max_new_tokens)
     if prompt_ids.is_empty() { return out }
     let last_logits: Vec<f32> = []
@@ -771,4 +782,70 @@ pub fn load_pnet_file(path: str) -> TernaryPulseModel needs { std.sys.Fs } fails
         std.sys.IoError { .. } => fail PnetError.IoFailed
     }
     deserialize_pnet(raw_vec)?
+}
+
+// =========================================================================
+// BLAKE3-256 Authenticated `.pstate v1` Persistent Liquid Online Memory Format
+// (Save & reload O(1) fast-weight state `S_t` across restarts with zero retraining!)
+// =========================================================================
+
+pub fn serialize_pstate(st: PulseState) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64 + st.mem.len() * 4)
+    out.push_str("PSTATE01")
+    out.push_u32_le(st.n_layers.to_u32())
+    out.push_u32_le(st.n_heads.to_u32())
+    out.push_u32_le(st.head_dim.to_u32())
+    out.push_u32_le((st.steps & 0xFFFF_FFFFu64).to_u32())
+    out.push_u32_le((st.steps >> 32).to_u32())
+    out.push_u32_le(st.mem.len().to_u32())
+    for i in 0..st.mem.len() {
+        push_f32_le(mut out, st.mem[i])
+    }
+    let digest = std.hash.blake3(out.view_of())
+    for i in 0..32 { out.push_byte(digest[i]) }
+    out
+}
+
+pub fn deserialize_pstate(raw: [u8]) -> PulseState fails { PnetError } {
+    if raw.len() < 64 { fail PnetError.Truncated }
+    if raw[0] != 'P' || raw[1] != 'S' || raw[2] != 'T' || raw[3] != 'A'
+        || raw[4] != 'T' || raw[5] != 'E' || raw[6] != '0' || raw[7] != '1' {
+        fail PnetError.BadMagic
+    }
+    let payload_len = raw.len() - 32
+    let expected = std.hash.blake3(raw[0..payload_len])
+    for i in 0..32 {
+        if raw[payload_len + i] != expected[i] { fail PnetError.ChecksumMismatch }
+    }
+    let n_layers = read_u32_le(raw, 8).to_u64()
+    let n_heads = read_u32_le(raw, 12).to_u64()
+    let head_dim = read_u32_le(raw, 16).to_u64()
+    let steps_lo = read_u32_le(raw, 20).to_u64()
+    let steps_hi = read_u32_le(raw, 24).to_u64()
+    let steps = steps_lo | (steps_hi << 32)
+    let mem_len = read_u32_le(raw, 28).to_u64()
+    let pos: u64 = 32
+    if pos + mem_len * 4 > payload_len { fail PnetError.Truncated }
+    let mem: Vec<f32> = Vec.with_capacity(mem_len)
+    for _ in 0..mem_len {
+        mem.push(read_f32_le(raw, pos))
+        pos += 4
+    }
+    PulseState { n_layers, n_heads, head_dim, steps, mem }
+}
+
+pub fn save_pstate_file(st: PulseState, path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let blob = serialize_pstate(st)
+    let bv = blob.view_of()
+    let vec_bytes: Vec<u8> = Vec.with_capacity(bv.len())
+    for i in 0..bv.len() { vec_bytes.push(bv[i]) }
+    std.sys.Fs.write(path, vec_bytes)?
+    bv.len()
+}
+
+pub fn load_pstate_file(path: str) -> PulseState needs { std.sys.Fs } fails { PnetError } {
+    let raw_vec = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail PnetError.IoFailed
+    }
+    deserialize_pstate(raw_vec)?
 }

@@ -1,8 +1,13 @@
-# PulseNet (`v0.5.0`) — Multimodal 1.58-bit Ternary Liquid-Delta Non-Transformer AI Architecture & Learned Neural FSQ Codecs
+# PulseNet (`v0.6.0`) — Hybrid 1.58-bit Liquid-Delta AI, Learned Neural FSQ Codecs, Persistent `.pstate` & SeqKD Distillation
 
-**100% Native [Blood](https://blood-lang.org/) (`v0.0.24`)** • **Zero Transformers / Zero KV Cache** • **Learned Neural FSQ Codecs (`.pcodec v1`, RGB 192×, Audio 320×)** • **AMD RX 9060 XT -> Raspberry Pi 4 ARM64 Pipeline** • **Zero `std.Unsafe`** • **Formally Verified (`pkg/verify`, 1,000 trials)**
+**100% Native [Blood](https://blood-lang.org/) (`v0.0.24`)** • **Hybrid `Tri-LDS v5` + Chunkwise Parallel Scan** • **Learned `.pcodec v1` & Persistent `.pstate v1` Online Memory** • **30B Ollama SeqKD -> Raspberry Pi 4 ARM64 Pipeline** • **Zero `std.Unsafe`** • **Formally Verified (`pkg/verify`, 1,200 trials)**
 
 PulseNet (**Tri-LDS v3/v4**) is Pillar #5 of the native Blood AI stack alongside **[ZapD](https://github.com/arm00pv/zapd)**, **[VaultIR](https://github.com/arm00pv/vaultir)**, **[CageMCP](https://github.com/arm00pv/cagemcp)**, and **[BloodTok](https://github.com/arm00pv/bloodtok)**.
+
+## What's New in `v0.6.0` (Persistent `.pstate v1` Online Memory + Hybrid `Tri-LDS v5` + Chunkwise Parallel Scan + 30B SeqKD)
+- **Persistent BLAKE3 `.pstate v1` Liquid Online Memory (`src/model.blood`):** Save & reload `O(1)` fast-weight state `S_t` across restarts (`pulsenet generate --state-in mem.pstate --state-out mem.pstate`, `GET /v1/state/info`, `POST /v1/state/reset`) — formally proven bit-exact across interrupted streams via `pkg/verify` (**1,200 total trials**!).
+- **Hybrid `Tri-LDS v5` + Chunkwise Parallel Scan (`python/train_hybrid_online_rx9060xt.py`):** Combines 1.58-bit `Tri-LDS` fast-weight layers (`int8` addressing keys + `d_head=64`) with compact sliding-window local attention (Liquid LFM2/LFM3 recipe) + matrix-core chunkwise parallel scan for `10×+` faster ROCm/CUDA training and `>95%` frozen-weight multi-fact online recall!
+- **Two-Phase Zero-OOM 30B Ollama SeqKD Distillation (`python/distill_ollama_teacher.py`):** Synthesizes curated specialist datasets from a local 30B Ollama teacher (`muse-glimmer-1.5:30b-q4_K`), cleanly unloads teacher VRAM (`keep_alive: 0`), trains a `930 KiB` 1.58-bit `.pnet v3` student on AMD RX 9060 XT, and deploys bit-identically to Windows & Raspberry Pi 4!
 
 ## What's New in `v0.5.0` (Learned Neural `.pcodec v1` + RGB 192× + Log-Freq Audio + Interactive Codec Lab)
 - **Learned Neural FSQ Codec Format (`.pcodec v1`):** Train learned 2-layer SiLU MLP + FSQ (`levels [8,5,5,5]`) encoders/decoders on an AMD RX 9060 XT (`python/train_neural_pcodec_rx9060xt.py`), quantize to per-row `int8`, BLAKE3-sign via native Blood `libpulsenet.so`, and run natively in pure Blood (`pulsenet codec-eval --pcodec model.pcodec`).

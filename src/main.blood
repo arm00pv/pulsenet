@@ -19,7 +19,7 @@ priv fn has_flag(args: [str], flag: str) -> bool {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    print_line("PulseNet v0.5.0 — Multimodal 1.58-bit Liquid-Delta AI & Learned Neural FSQ Codecs (Native Blood)")?
+    print_line("PulseNet v0.6.0 — Multimodal 1.58-bit Hybrid Liquid-Delta AI, Learned FSQ Codecs & Persistent .pstate (Native Blood)")?
     print_line("")?
     print_line("Usage: pulsenet <command> [options]")?
     print_line("")?
@@ -28,7 +28,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_line("  codec-bench [--json]                                       Benchmark native Blood Vision, RGB, Video-Delta & Audio FSQ Codecs")?
     print_line("  codec-eval  --pcodec F.pcodec [--json]                     Evaluate a BLAKE3-verified Learned Neural FSQ Codec (.pcodec v1)")?
     print_line("  train    <file> [--epochs 40] [--heads 4] [--out F.pnet]   Train on corpus & save BLAKE3 1.58-bit .pnet v3 checkpoint")?
-    print_line("  generate --model F.pnet --prompt TEXT [--max-tokens 48]    Run addition-only 1.58-bit ternary inference")?
+    print_line("  generate --model F.pnet --prompt TEXT [--max-tokens 48] [--state-in S.pstate] [--state-out S.pstate]")?
     print_line("  serve    [--port 8795] [--d-model 32] [--layers 2] [--heads 4]")?
     print_line("  version")?
 }
@@ -212,7 +212,7 @@ pub fn main() -> u8 {
                 print_usage()?
             } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
                 let abi = pulsenet.ffi.pulsenet_version_abi()
-                print_line("pulsenet 0.5.0 (abi=${abi}, Blood native Tri-LDS v4 Multimodal 1.58-bit SSM + Learned Neural FSQ .pcodec)")?
+                print_line("pulsenet 0.6.0 (abi=${abi}, Blood native Hybrid Tri-LDS + Learned .pcodec + Persistent .pstate)")?
             } else if cmd == "codec-bench" {
                 run_codec_bench(as_json)?
             } else if cmd == "codec-eval" {
@@ -278,6 +278,8 @@ pub fn main() -> u8 {
                 let model_path = "model.pnet"
                 let prompt = "PulseNet"
                 let max_tok: u64 = 48
+                let state_in = ""
+                let state_out = ""
                 let i: u64 = 1
                 while i < args.len() {
                     if args[i] == "--model" && i + 1 < args.len() {
@@ -289,14 +291,31 @@ pub fn main() -> u8 {
                     } else if args[i] == "--max-tokens" && i + 1 < args.len() {
                         max_tok = std.num.parse_u64(args[i + 1]) ?? 48
                         i += 2
+                    } else if args[i] == "--state-in" && i + 1 < args.len() {
+                        state_in = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--state-out" && i + 1 < args.len() {
+                        state_out = args[i + 1].clone()
+                        i += 2
                     } else {
                         i += 1
                     }
                 }
                 match try pulsenet.model.load_pnet_file(model_path) {
                     .Ok(qm) => {
+                        let st = if !state_in.is_empty() {
+                            match try pulsenet.model.load_pstate_file(state_in) {
+                                .Ok(loaded_st) => loaded_st
+                                .Err(_) => pulsenet.model.PulseState.new(qm.cfg)
+                            }
+                        } else {
+                            pulsenet.model.PulseState.new(qm.cfg)
+                        }
                         let pids = pulsenet.model.bytes_to_ids(prompt)
-                        let gen = pulsenet.model.generate_ternary(qm, pids, max_tok)
+                        let gen = pulsenet.model.generate_ternary_with_state(qm, mut st, pids, max_tok)
+                        if !state_out.is_empty() {
+                            let _ = pulsenet.model.save_pstate_file(st, state_out)?
+                        }
                         print_line("${prompt}${pulsenet.model.ids_to_text(gen)}")?
                     }
                     .Err(_) => {

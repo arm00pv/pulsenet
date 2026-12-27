@@ -10,7 +10,7 @@ import pulsenet
 
 
 def main() -> None:
-    assert pulsenet.version_abi() == 500
+    assert pulsenet.version_abi() == 600
     assert pulsenet.state_bytes(2, 32, 4) == 2048
     trits = [1, -1, 0, 1, -1, 1, 0, -1]
     packed = pulsenet.pack_trits(trits)
