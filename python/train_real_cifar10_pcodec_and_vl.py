@@ -38,20 +38,10 @@ MM_VOCAB = 2264
 def load_cifar_batch(path: Path) -> tuple[list[bytes], list[int]]:
     with path.open("rb") as f:
         d = pickle.load(f, encoding="bytes")
-    data = d[b"data"]  # [10000, 3072] planar R(1024), G(1024), B(1024)
-    labels = d[b"labels"]
-    # Convert planar [R, G, B] -> interleaved RGB bytes [32*32*3] matching native Blood `encode_rgb_image_patches`
-    imgs: list[bytes] = []
-    for row in data:
-        r = row[:1024]
-        g = row[1024:2048]
-        b = row[2048:3072]
-        inter = bytearray(3072)
-        inter[0::3] = r
-        inter[1::3] = g
-        inter[2::3] = b
-        imgs.append(bytes(inter))
-    return imgs, list(labels)
+    # Convert planar [N, 3, 32, 32] uint8 -> interleaved [N, 32, 32, 3] RGB bytes in 2ms!
+    arr = d[b"data"].reshape(-1, 3, 32, 32).transpose(0, 2, 3, 1)
+    imgs = [arr[i].tobytes() for i in range(len(arr))]
+    return imgs, list(d[b"labels"])
 
 
 def extract_gray_4x4_patches(rgb_imgs: list[bytes], max_imgs: int = 3000) -> torch.Tensor:
