@@ -87,24 +87,55 @@ pub fn quantize_absmean_ternary(weights: [f32], rows: u64, cols: u64) -> Ternary
     }
 }
 
-/// Addition/Subtraction-Only 1.58-bit BitLinear Matrix-Vector Multiply (`y = scale * (Q · x)`).
-/// Executes ZERO floating-point multiplications inside the inner dot-product loop!
+/// Fast Byte-Aligned 4x-Unrolled 1.58-bit BitLinear Matrix-Vector Multiply (`y = scale * (Q · x)`).
+/// Hoists bounds/alignment checks outside the inner loop, skips all-zero 4-trit bytes, and unpacks
+/// 4 ternary weights per byte into 4 independent accumulators for clean LLVM auto-vectorization (zero `std.Unsafe`!).
 pub fn bitlinear_matvec(m: TernaryMatrix, x: [f32]) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity(m.rows)
+    let cols = m.cols
+    let xlen = x.len()
+    let plen = m.packed.len()
+    let lut: [f32; 4] = [0.0f32, 1.0f32, -1.0f32, 0.0f32]
+
     for r in 0..m.rows {
-        let acc: f32 = 0.0f32
-        let row_base = r * m.cols
-        for c in 0..m.cols {
+        let row_base = r * cols
+        let acc0: f32 = 0.0f32
+        let acc1: f32 = 0.0f32
+        let acc2: f32 = 0.0f32
+        let acc3: f32 = 0.0f32
+        let c: u64 = 0
+
+        if (row_base & 3u64) == 0u64 && cols <= xlen {
+            let n4 = cols >> 2
+            let p_base = row_base >> 2
+            if p_base + n4 <= plen {
+                for bi in 0..n4 {
+                    let b = m.packed[p_base + bi]
+                    if b != 0u8 {
+                        let base_c = bi << 2
+                        acc0 += x[base_c] * lut[(b & 0x03u8).to_u64()]
+                        acc1 += x[base_c + 1] * lut[((b >> 2u8) & 0x03u8).to_u64()]
+                        acc2 += x[base_c + 2] * lut[((b >> 4u8) & 0x03u8).to_u64()]
+                        acc3 += x[base_c + 3] * lut[((b >> 6u8) & 0x03u8).to_u64()]
+                    }
+                }
+                c = n4 << 2
+            }
+        }
+
+        let acc = (acc0 + acc1) + (acc2 + acc3)
+        while c < cols {
             let idx = row_base + c
-            let byte_idx = idx / 4
-            let shift = ((idx % 4) * 2).to_u8()
-            let code = if byte_idx < m.packed.len() { (m.packed[byte_idx] >> shift) & 0x03u8 } else { 0u8 }
-            let xv = if c < x.len() { x[c] } else { 0.0f32 }
+            let byte_idx = idx >> 2
+            let shift = ((idx & 3u64) << 1).to_u8()
+            let code = if byte_idx < plen { (m.packed[byte_idx] >> shift) & 0x03u8 } else { 0u8 }
+            let xv = if c < xlen { x[c] } else { 0.0f32 }
             if code == 1u8 {
                 acc += xv
             } else if code == 2u8 {
                 acc -= xv
             }
+            c += 1
         }
         out.push(acc * m.scale)
     }
@@ -189,11 +220,27 @@ pub fn quantize_int8_per_row(w: [f32], rows: u64, cols: u64) -> Int8Matrix {
 
 pub fn int8_matvec(m: Int8Matrix, x: [f32]) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity(m.rows)
+    let cols = m.cols
+    let n4 = cols >> 2
     for r in 0..m.rows {
-        let base = r * m.cols
-        let acc: f32 = 0.0f32
-        for c in 0..m.cols {
+        let base = r * cols
+        let a0: f32 = 0.0f32
+        let a1: f32 = 0.0f32
+        let a2: f32 = 0.0f32
+        let a3: f32 = 0.0f32
+        for bi in 0..n4 {
+            let c = bi << 2
+            let wb = base + c
+            a0 += m.weights[wb].to_f32() * x[c]
+            a1 += m.weights[wb + 1].to_f32() * x[c + 1]
+            a2 += m.weights[wb + 2].to_f32() * x[c + 2]
+            a3 += m.weights[wb + 3].to_f32() * x[c + 3]
+        }
+        let acc = (a0 + a1) + (a2 + a3)
+        let c = n4 << 2
+        while c < cols {
             acc += m.weights[base + c].to_f32() * x[c]
+            c += 1
         }
         out.push(acc * m.row_scales[r])
     }

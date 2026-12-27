@@ -14,8 +14,10 @@ import argparse
 import json
 import math
 import random
+import re
 import time
 import urllib.request
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -120,6 +122,82 @@ def compute_ndcg_at_k(
         ndcgs.append(dcg / idcg if idcg > 0 else 0.0)
         recalls.append(hits / max(1, len(rel_map)))
     return 100.0 * (sum(ndcgs) / max(1, len(ndcgs))), 100.0 * (sum(recalls) / max(1, len(recalls)))
+
+
+def build_bm25_scores(corpus_texts: list[str], query_texts: list[str], k1: float = 1.5, b: float = 0.75) -> np.ndarray:
+    """Exact Okapi BM25 scoring matching native Blood `VaultIR/src/bm25.blood` (k1=1.5, b=0.75)."""
+    tok_re = re.compile(r"[a-z0-9]+")
+    N = len(corpus_texts)
+    doc_tfs: list[Counter[str]] = []
+    doc_lens = np.zeros(N, dtype=np.float32)
+    df: Counter[str] = Counter()
+    inv_idx: dict[str, list[tuple[int, int]]] = {}
+    for i, txt in enumerate(corpus_texts):
+        toks = tok_re.findall(txt.lower())
+        doc_lens[i] = len(toks)
+        tf = Counter(toks)
+        doc_tfs.append(tf)
+        for term, cnt in tf.items():
+            df[term] += 1
+            inv_idx.setdefault(term, []).append((i, cnt))
+    avgdl = float(doc_lens.mean()) if N > 0 else 1.0
+    scores = np.zeros((len(query_texts), N), dtype=np.float32)
+    for qi, qtxt in enumerate(query_texts):
+        for term in set(tok_re.findall(qtxt.lower())):
+            postings = inv_idx.get(term)
+            if not postings:
+                continue
+            idf = math.log((N - len(postings) + 0.5) / (len(postings) + 0.5) + 1.0)
+            for di, cnt in postings:
+                denom = cnt + k1 * (1.0 - b + b * (float(doc_lens[di]) / avgdl))
+                scores[qi, di] += idf * (cnt * (k1 + 1.0)) / max(denom, 1e-6)
+    return scores
+
+
+def eval_ranking_matrix(
+    scores: np.ndarray,
+    qids: list[str],
+    cids: list[str],
+    qrels: dict[str, dict[str, int]],
+    k: int = 10,
+) -> tuple[float, float]:
+    ndcgs, recalls = [], []
+    for qi, qid in enumerate(qids):
+        rel_map = qrels.get(qid, {})
+        if not rel_map:
+            continue
+        top_idx = np.argpartition(-scores[qi], min(k, scores.shape[1] - 1))[:k]
+        top_idx = top_idx[np.argsort(-scores[qi, top_idx])]
+        dcg = 0.0
+        hits = 0
+        for rank, doc_i in enumerate(top_idx, start=1):
+            rel = rel_map.get(cids[int(doc_i)], 0)
+            if rel > 0:
+                dcg += (2.0**rel - 1.0) / math.log2(rank + 1.0)
+                hits += 1
+        ideal_rels = sorted(rel_map.values(), reverse=True)[:k]
+        idcg = sum((2.0**r - 1.0) / math.log2(rank + 1.0) for rank, r in enumerate(ideal_rels, start=1))
+        ndcgs.append(dcg / idcg if idcg > 0 else 0.0)
+        recalls.append(hits / max(1, len(rel_map)))
+    return 100.0 * (sum(ndcgs) / max(1, len(ndcgs))), 100.0 * (sum(recalls) / max(1, len(recalls)))
+
+
+def hybrid_rrf_scores(bm25: np.ndarray, dense_sim: np.ndarray, top_pool: int = 100, rrf_k: int = 60, w_bm25: float = 1.0, w_dense: float = 1.0) -> np.ndarray:
+    """Exact Reciprocal Rank Fusion matching native Blood `VaultIR/src/engine.blood`."""
+    Nq, Nd = bm25.shape
+    fused = np.zeros((Nq, Nd), dtype=np.float32)
+    tp = min(top_pool, Nd)
+    for qi in range(Nq):
+        b_top = np.argpartition(-bm25[qi], tp - 1)[:tp]
+        b_top = b_top[np.argsort(-bm25[qi, b_top])]
+        for r, di in enumerate(b_top, start=1):
+            if bm25[qi, di] > 0:
+                fused[qi, di] += w_bm25 / (rrf_k + r)
+        d_top = np.argpartition(-dense_sim[qi], tp - 1)[:tp]
+        d_top = d_top[np.argsort(-dense_sim[qi, d_top])]
+        for r, di in enumerate(d_top, start=1):
+            fused[qi, di] += w_dense / (rrf_k + r)
+    return fused
 
 
 @torch.no_grad()
@@ -243,6 +321,23 @@ def main() -> None:
     tr_q_ids, tr_q_l = tr_q_ids.to(device), tr_q_l.to(device)
     tr_d_ids, tr_d_l = tr_d_ids.to(device), tr_d_l.to(device)
 
+    # Pre-mine top-8 teacher hard-negative corpus indices for every training query (0.5s on GPU!)
+    t_hn = time.time()
+    all_doc_txts = sf_d_txts + nf_d_txts
+    doc_txt_to_global = {txt: i for i, txt in enumerate(all_doc_txts)}
+    tr_pos_global = torch.tensor([doc_txt_to_global[t] for t in tr_d_txts], dtype=torch.long, device=device)
+    hard_negs = torch.zeros((len(train_pairs), 8), dtype=torch.long)
+    with torch.no_grad():
+        for i in range(0, len(train_pairs), 512):
+            sims = tr_q_t[i : i + 512] @ all_doc_t.T  # (B, 8816)
+            # Mask out exact positive doc
+            rows = torch.arange(sims.size(0), device=device)
+            sims[rows, tr_pos_global[i : i + 512]] = -1e9
+            # Take ranks 2..10 (strong hard negatives while avoiding unlabeled false negatives at rank 1!)
+            top10 = torch.topk(sims, k=10, dim=-1).indices[:, 2:10].cpu()
+            hard_negs[i : i + 512] = top10
+    print(f"[Hard-Negative Mining] Mined top-8 teacher hard negatives for {len(train_pairs):,} train queries in {time.time()-t_hn:.2f}s!", flush=True)
+
     model = PulseNetTriLDSv3(
         vocab_size=btok.vocab_size,
         d_model=768,
@@ -273,31 +368,44 @@ def main() -> None:
     t0 = time.time()
     model.train()
     for step in range(1, args.steps + 1):
-        # Anti-Collapse Pairwise Similarity-Matrix KL Distillation (MarginMSE/KL) + MRL InfoNCE!
-        # Matches the teacher's exact pairwise ranking geometry `Q @ D.T` instead of raw cone-mean vectors!
+        # Anti-Collapse Pairwise Similarity-Matrix KL + Teacher-Mined Hard Negatives + MRL InfoNCE!
         bi = torch.randint(0, len(train_pairs), (args.batch_size,), device=device)
+        # Sample 1 hard-negative doc per query from pre-mined top-8 teacher confounders
+        hn_pick = torch.randint(0, 8, (args.batch_size,))
+        hn_idx = hard_negs[bi.cpu(), hn_pick]
+        hn_ids = all_doc_ids[hn_idx].to(device)
+        hn_l = all_doc_l[hn_idx].to(device)
+        hn_t = all_doc_t[hn_idx]
 
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             qe = encode_batch_embeddings(model, tr_q_ids[bi], tr_q_l[bi])
             de = encode_batch_embeddings(model, tr_d_ids[bi], tr_d_l[bi])
+            he = encode_batch_embeddings(model, hn_ids, hn_l)
             scale = log_temp.exp().clamp(5.0, 40.0)
 
-            # 1. Supervised MRL InfoNCE across 768D, 256D, and 128D
-            loss_nce = infonce(qe, de, scale) + 0.5 * infonce(qe, de, scale, 256) + 0.35 * infonce(qe, de, scale, 128)
+            # Combine positives + hard negatives -> (B, 2B) asymmetric contrastive pool!
+            cand_s = torch.cat([de, he], dim=0)  # (2B, D)
+            cand_t = torch.cat([tr_d_t[bi], hn_t], dim=0)
+            labels = torch.arange(qe.size(0), device=device)
 
-            # 2. Pairwise Teacher Similarity-Matrix KL Distillation (eliminates anisotropy cone collapse!)
-            t_sim = (tr_q_t[bi].float() @ tr_d_t[bi].float().T) * 20.0
-            s_sim = (qe.float() @ de.float().T) * scale
-            p_t_row = F.softmax(t_sim, dim=-1)
-            p_t_col = F.softmax(t_sim.T, dim=-1)
-            loss_kl = 0.5 * (
-                F.kl_div(F.log_softmax(s_sim, dim=-1), p_t_row, reduction="batchmean")
-                + F.kl_div(F.log_softmax(s_sim.T, dim=-1), p_t_col, reduction="batchmean")
-            )
+            def asym_nce(q_v: torch.Tensor, c_v: torch.Tensor, dim: int | None = None) -> torch.Tensor:
+                qv = F.normalize(q_v[:, :dim] if dim else q_v, p=2, dim=-1, eps=1e-6)
+                cv = F.normalize(c_v[:, :dim] if dim else c_v, p=2, dim=-1, eps=1e-6)
+                return F.cross_entropy((qv @ cv.T) * scale, labels)
 
-            # 3. Mild light anchor toward teacher subspace (0.15 weight so cone-mean shortcut is impossible!)
-            loss_align = 0.5 * ((1.0 - (qe * tr_q_t[bi]).sum(dim=-1)).mean() + (1.0 - (de * tr_d_t[bi]).sum(dim=-1)).mean())
-            loss = loss_nce + 1.5 * loss_kl + 0.15 * loss_align
+            loss_nce = asym_nce(qe, cand_s) + 0.5 * asym_nce(qe, cand_s, 256) + 0.35 * asym_nce(qe, cand_s, 128) + 0.5 * infonce(qe, de, scale)
+
+            # Pairwise Teacher Similarity-Matrix KL Distillation over full (B x 2B) pos + hard-neg pool!
+            t_sim = (tr_q_t[bi].float() @ cand_t.float().T) * 20.0
+            s_sim = (qe.float() @ cand_s.float().T) * scale
+            loss_kl = F.kl_div(F.log_softmax(s_sim, dim=-1), F.softmax(t_sim, dim=-1), reduction="batchmean")
+
+            # Also keep 256D MRL pairwise teacher ranking aligned!
+            t_sim256 = (F.normalize(tr_q_t[bi, :256].float(), p=2, dim=-1) @ F.normalize(cand_t[:, :256].float(), p=2, dim=-1).T) * 20.0
+            s_sim256 = (F.normalize(qe[:, :256].float(), p=2, dim=-1) @ F.normalize(cand_s[:, :256].float(), p=2, dim=-1).T) * scale
+            loss_kl256 = F.kl_div(F.log_softmax(s_sim256, dim=-1), F.softmax(t_sim256, dim=-1), reduction="batchmean")
+
+            loss = loss_nce + 1.5 * loss_kl + 0.75 * loss_kl256
 
         opt.zero_grad()
         loss.backward()
@@ -329,16 +437,32 @@ def main() -> None:
     sf_qe = encode_all_student(model, sf_q_ids, sf_q_l, device, use_bf16)
     nf_de = encode_all_student(model, nf_d_ids, nf_d_l, device, use_bf16)
     nf_qe = encode_all_student(model, nf_q_ids, nf_q_l, device, use_bf16)
-    sf768, _ = compute_ndcg_at_k(sf_qe, sf_de, sf_te_qids, sf_cids, sf_te, 10, 768)
+    sf768, sf_r10_f = compute_ndcg_at_k(sf_qe, sf_de, sf_te_qids, sf_cids, sf_te, 10, 768)
     sf256, _ = compute_ndcg_at_k(sf_qe, sf_de, sf_te_qids, sf_cids, sf_te, 10, 256)
     sf128, _ = compute_ndcg_at_k(sf_qe, sf_de, sf_te_qids, sf_cids, sf_te, 10, 128)
-    nf768, _ = compute_ndcg_at_k(nf_qe, nf_de, nf_te_qids, nf_cids, nf_te, 10, 768)
+    nf768, nf_r10_f = compute_ndcg_at_k(nf_qe, nf_de, nf_te_qids, nf_cids, nf_te, 10, 768)
     nf256, _ = compute_ndcg_at_k(nf_qe, nf_de, nf_te_qids, nf_cids, nf_te, 10, 256)
     nf128, _ = compute_ndcg_at_k(nf_qe, nf_de, nf_te_qids, nf_cids, nf_te, 10, 128)
+
+    # Evaluate Pure-Blood Stack: `VaultIR Okapi BM25` + `Pulse-Embed-v1.1` Hybrid RRF on OFFICIAL BEIR!
+    sf_bm25 = build_bm25_scores([sf_corp[c] for c in sf_cids], [sf_q[q] for q in sf_te_qids])
+    nf_bm25 = build_bm25_scores([nf_corp[c] for c in nf_cids], [nf_q[q] for q in nf_te_qids])
+    sf_bm25_n, sf_bm25_r = eval_ranking_matrix(sf_bm25, sf_te_qids, sf_cids, sf_te, 10)
+    nf_bm25_n, nf_bm25_r = eval_ranking_matrix(nf_bm25, nf_te_qids, nf_cids, nf_te, 10)
+    sf_dense_np = (sf_qe @ sf_de.T).cpu().numpy()
+    nf_dense_np = (nf_qe @ nf_de.T).cpu().numpy()
+    sf_hyb_n, sf_hyb_r = eval_ranking_matrix(hybrid_rrf_scores(sf_bm25, sf_dense_np), sf_te_qids, sf_cids, sf_te, 10)
+    nf_hyb_n, nf_hyb_r = eval_ranking_matrix(hybrid_rrf_scores(nf_bm25, nf_dense_np), nf_te_qids, nf_cids, nf_te, 10)
     print(
-        f"\n[EXPORTED BEIR FLAGSHIP] `{out_p.name}` ({pnet_bytes/1024/1024:.2f} MiB vs 274 MB teacher = {274/(pnet_bytes/1024/1024):.1f}x smaller!)\n"
-        f"  OFFICIAL BEIR SciFact  NDCG@10: Student 768D={sf768:.2f} | 256D={sf256:.2f} | 128D={sf128:.2f}  (Teacher 137M = {sf_t768:.2f})\n"
-        f"  OFFICIAL BEIR NFCorpus NDCG@10: Student 768D={nf768:.2f} | 256D={nf256:.2f} | 128D={nf128:.2f}  (Teacher 137M = {nf_t768:.2f})",
+        f"\n[EXPORTED BEIR v1.1 FLAGSHIP] `{out_p.name}` ({pnet_bytes/1024/1024:.2f} MiB vs 274 MB teacher = {274/(pnet_bytes/1024/1024):.1f}x smaller!)\n"
+        f"  OFFICIAL BEIR SciFact  NDCG@10:\n"
+        f"    Pulse-Embed-v1.1 Dense (18 MiB)        : 768D={sf768:.2f} (R@10={sf_r10_f:.1f}%) | 256D={sf256:.2f} | 128D={sf128:.2f}\n"
+        f"    VaultIR Okapi BM25 only                : {sf_bm25_n:.2f} (R@10={sf_bm25_r:.1f}%)\n"
+        f"    PURE-BLOOD HYBRID (VaultIR+Pulse-Embed): {sf_hyb_n:.2f} (R@10={sf_hyb_r:.1f}%)  [vs 137M nomic-embed-text = {sf_t768:.2f}!]\n"
+        f"  OFFICIAL BEIR NFCorpus NDCG@10:\n"
+        f"    Pulse-Embed-v1.1 Dense (18 MiB)        : 768D={nf768:.2f} (R@10={nf_r10_f:.1f}%) | 256D={nf256:.2f} | 128D={nf128:.2f}\n"
+        f"    VaultIR Okapi BM25 only                : {nf_bm25_n:.2f} (R@10={nf_bm25_r:.1f}%)\n"
+        f"    PURE-BLOOD HYBRID (VaultIR+Pulse-Embed): {nf_hyb_n:.2f} (R@10={nf_hyb_r:.1f}%)  [vs 137M nomic-embed-text = {nf_t768:.2f}!]",
         flush=True,
     )
 
