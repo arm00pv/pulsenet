@@ -273,23 +273,31 @@ def main() -> None:
     t0 = time.time()
     model.train()
     for step in range(1, args.steps + 1):
-        # Mix supervised (query, doc) contrastive distillation + unsupervised full-corpus teacher distillation!
+        # Anti-Collapse Pairwise Similarity-Matrix KL Distillation (MarginMSE/KL) + MRL InfoNCE!
+        # Matches the teacher's exact pairwise ranking geometry `Q @ D.T` instead of raw cone-mean vectors!
         bi = torch.randint(0, len(train_pairs), (args.batch_size,), device=device)
-        ci = torch.randint(0, len(all_doc_ids), (args.batch_size,), device=torch.device("cpu"))
-        c_ids, c_l, c_t = all_doc_ids[ci].to(device), all_doc_l[ci].to(device), all_doc_t[ci]
 
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             qe = encode_batch_embeddings(model, tr_q_ids[bi], tr_q_l[bi])
             de = encode_batch_embeddings(model, tr_d_ids[bi], tr_d_l[bi])
-            ce = encode_batch_embeddings(model, c_ids, c_l)
-            scale = log_temp.exp().clamp(1.0, 50.0)
-            loss_nce = infonce(qe, de, scale) + 0.5 * infonce(qe, de, scale, 256) + 0.3 * infonce(qe, de, scale, 128)
-            dist_q = (1.0 - (qe * tr_q_t[bi]).sum(dim=-1)).mean()
-            dist_d = (1.0 - (de * tr_d_t[bi]).sum(dim=-1)).mean()
-            dist_c = (1.0 - (ce * c_t).sum(dim=-1)).mean()
-            # Also match 256-D MRL subspace directly to teacher's top-256 subspace
-            dist_256 = (1.0 - (F.normalize(ce[:, :256], p=2, dim=-1) * F.normalize(c_t[:, :256], p=2, dim=-1)).sum(dim=-1)).mean()
-            loss = loss_nce + 2.5 * (dist_q + dist_d + dist_c) + 1.0 * dist_256
+            scale = log_temp.exp().clamp(5.0, 40.0)
+
+            # 1. Supervised MRL InfoNCE across 768D, 256D, and 128D
+            loss_nce = infonce(qe, de, scale) + 0.5 * infonce(qe, de, scale, 256) + 0.35 * infonce(qe, de, scale, 128)
+
+            # 2. Pairwise Teacher Similarity-Matrix KL Distillation (eliminates anisotropy cone collapse!)
+            t_sim = (tr_q_t[bi].float() @ tr_d_t[bi].float().T) * 20.0
+            s_sim = (qe.float() @ de.float().T) * scale
+            p_t_row = F.softmax(t_sim, dim=-1)
+            p_t_col = F.softmax(t_sim.T, dim=-1)
+            loss_kl = 0.5 * (
+                F.kl_div(F.log_softmax(s_sim, dim=-1), p_t_row, reduction="batchmean")
+                + F.kl_div(F.log_softmax(s_sim.T, dim=-1), p_t_col, reduction="batchmean")
+            )
+
+            # 3. Mild light anchor toward teacher subspace (0.15 weight so cone-mean shortcut is impossible!)
+            loss_align = 0.5 * ((1.0 - (qe * tr_q_t[bi]).sum(dim=-1)).mean() + (1.0 - (de * tr_d_t[bi]).sum(dim=-1)).mean())
+            loss = loss_nce + 1.5 * loss_kl + 0.15 * loss_align
 
         opt.zero_grad()
         loss.backward()
@@ -297,7 +305,7 @@ def main() -> None:
         opt.step()
         sched.step()
 
-        if step in (1, 200, 400, args.steps):
+        if step in (1, args.steps // 3, (2 * args.steps) // 3, args.steps):
             sf_de = encode_all_student(model, sf_d_ids, sf_d_l, device, use_bf16)
             sf_qe = encode_all_student(model, sf_q_ids, sf_q_l, device, use_bf16)
             nf_de = encode_all_student(model, nf_d_ids, nf_d_l, device, use_bf16)
