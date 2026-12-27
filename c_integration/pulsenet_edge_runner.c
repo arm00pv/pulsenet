@@ -430,7 +430,7 @@ static float sigmoidf(float x) {
     return y < 1e-4f ? 1e-4f : (y > 0.9999f ? 0.9999f : y);
 }
 
-static uint32_t forward_step(const PulseModel *m, float *state, uint32_t tok, float *logits, float *scratch) {
+static void forward_step_hidden(const PulseModel *m, float *state, uint32_t tok, float *out_hnorm, float *scratch) {
     uint32_t d = m->d_model, H = m->n_heads, hd = d / H, dff = m->d_ff;
     float inv_norm = 1.0f / ((float)hd + 1.0f);
     float *h = scratch;
@@ -494,7 +494,12 @@ static uint32_t forward_step(const PulseModel *m, float *state, uint32_t tok, fl
             for (uint32_t j = 0; j < d; j++) h[j] += proj[j];
         }
     }
-    rmsnorm(h, xn, d);
+    rmsnorm(h, out_hnorm, d);
+}
+
+static uint32_t forward_step(const PulseModel *m, float *state, uint32_t tok, float *logits, float *scratch) {
+    float *xn = scratch + m->d_model;
+    forward_step_hidden(m, state, tok, xn, scratch);
     int8_matvec(&m->lm_head, xn, logits);
     uint32_t best = 0;
     float best_v = logits[0] + m->lm_bias[0];
@@ -503,6 +508,35 @@ static uint32_t forward_step(const PulseModel *m, float *state, uint32_t tok, fl
         if (logits[i] > best_v) { best_v = logits[i]; best = i; }
     }
     return best;
+}
+
+static size_t embed_text_vec(const PulseModel *m, const BtokVocab *btok, int has_btok,
+                             const char *text, float *state, size_t state_n,
+                             float *out_vec, float *scratch) {
+    memset(state, 0, state_n * sizeof(float));
+    memset(out_vec, 0, m->d_model * sizeof(float));
+    size_t plen = strlen(text);
+    uint32_t *pids = (uint32_t *)malloc((plen + 1) * sizeof(uint32_t));
+    size_t n = plen;
+    if (has_btok) n = encode_btok(btok, text, pids);
+    else for (size_t i = 0; i < plen; i++) pids[i] = (uint8_t)text[i];
+    float *hnorm = (float *)malloc(m->d_model * sizeof(float));
+    for (size_t i = 0; i < n; i++) {
+        forward_step_hidden(m, state, pids[i], hnorm, scratch);
+        for (uint32_t j = 0; j < m->d_model; j++) out_vec[j] += hnorm[j];
+    }
+    free(hnorm);
+    free(pids);
+    if (n > 0) {
+        float inv_n = 1.0f / (float)n;
+        float sq = 0.0f;
+        for (uint32_t j = 0; j < m->d_model; j++) { out_vec[j] *= inv_n; sq += out_vec[j] * out_vec[j]; }
+        if (sq > 1e-12f) {
+            float inv_norm = 1.0f / sqrtf(sq);
+            for (uint32_t j = 0; j < m->d_model; j++) out_vec[j] *= inv_norm;
+        }
+    }
+    return n;
 }
 
 int main(int argc, char **argv) {
@@ -519,12 +553,23 @@ int main(int argc, char **argv) {
     int max_tok = argc >= 4 ? atoi(argv[3]) : 96;
     BtokVocab btok = {0};
     int has_btok = 0;
+    int embed_mode = 0;
+    const char *compare_txt = NULL;
     int nthreads = 4;
-    for (int i = 3; i < argc - 1; i++) {
-        if (strcmp(argv[i], "--btok") == 0) {
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--btok") == 0 && i + 1 < argc) {
             if (load_btok(argv[i + 1], &btok) == 0) has_btok = 1;
-        } else if (strcmp(argv[i], "--threads") == 0) {
+            i++;
+        } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
             nthreads = atoi(argv[i + 1]);
+            i++;
+        } else if (strcmp(argv[i], "--embed") == 0 && i + 1 < argc) {
+            embed_mode = 1;
+            prompt = argv[i + 1];
+            i++;
+        } else if (strcmp(argv[i], "--compare") == 0 && i + 1 < argc) {
+            compare_txt = argv[i + 1];
+            i++;
         }
     }
     pool_init(nthreads);
@@ -533,6 +578,33 @@ int main(int argc, char **argv) {
     float *state = (float *)calloc(state_n, sizeof(float));
     float *logits = (float *)malloc((size_t)m.vocab_size * sizeof(float));
     float *scratch = (float *)malloc((size_t)(12 * m.d_model + 2 * (m.d_ff > 0 ? m.d_ff : 1)) * sizeof(float));
+
+    if (embed_mode) {
+        float *ea = (float *)malloc((size_t)m.d_model * sizeof(float));
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        size_t n_a = embed_text_vec(&m, &btok, has_btok, prompt, state, state_n, ea, scratch);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+        if (compare_txt) {
+            float *eb = (float *)malloc((size_t)m.d_model * sizeof(float));
+            size_t n_b = embed_text_vec(&m, &btok, has_btok, compare_txt, state, state_n, eb, scratch);
+            float dot = 0.0f;
+            for (uint32_t j = 0; j < m.d_model; j++) dot += ea[j] * eb[j];
+            printf("PulseNet Edge Embed (d=%u, %zu+%zu toks) | cosine_similarity = %.7f | %.2f ms/embed (%s %dT)\n",
+                   m.d_model, n_a, n_b, dot, ms, PULSENET_HAS_NEON ? "NEON" : "SIMD", g_num_threads);
+            free(eb);
+        } else {
+            printf("PulseNet Edge Embed (d=%u, %zu toks) | head=[%.4f, %.4f, %.4f, %.4f] | %.2f ms/embed (%s %dT)\n",
+                   m.d_model, n_a, ea[0], ea[1], ea[2], ea[3], ms, PULSENET_HAS_NEON ? "NEON" : "SIMD", g_num_threads);
+        }
+        free(ea);
+        pool_shutdown();
+        free(state);
+        free(logits);
+        free(scratch);
+        return 0;
+    }
 
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
