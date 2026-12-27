@@ -447,7 +447,7 @@ pub fn handle_request(
     if method == "GET" && path == "/stats" { return handle_stats(srv) }
     if method == "GET" && path == "/v1/models" { return handle_openai_models(srv) }
     if method == "POST" && path == "/v1/chat/completions" { return handle_openai_chat(mut srv, body) }
-    if method == "POST" && path == "/v1/embeddings" { return handle_openai_embeddings(srv, body) }
+    if method == "POST" && (path == "/v1/embeddings" || path == "/api/embed") { return handle_openai_embeddings(srv, body) }
     if method == "GET" && path == "/v1/state/info" { return handle_state_info(srv) }
     if method == "POST" && path == "/v1/state/reset" { return handle_state_reset(mut srv) }
     if method == "GET" && (path == "/" || path == "/ui") {

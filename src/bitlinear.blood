@@ -222,17 +222,17 @@ pub fn safe_exp(x: f32) -> f32 {
 
 /// Fast natural logarithm `ln(x)` for positive `x` via Newton-Halley refinement on `safe_exp`.
 pub fn safe_ln(x: f32) -> f32 {
-    let v = if x < 0.0000001f32 { 0.0000001f32 } else { x }
+    let v = if x < 0.0000001f32 { 0.0000001f32 } else if x > 1000000000000000.0f32 { 1000000000000000.0f32 } else { x }
     let vd = v.to_f64()
     let ln2 = 0.6931471805599453f64
-    // Normalize vd into [0.707, 1.414]
+    // Normalize vd into [0.707, 1.414] with guaranteed termination guard
     let m = vd
     let k: i64 = 0
-    while m > 1.41421356237 {
+    while m > 1.41421356237 && k < 128 {
         m *= 0.5
         k += 1
     }
-    while m < 0.70710678118 {
+    while m < 0.70710678118 && k > -128 {
         m *= 2.0
         k -= 1
     }

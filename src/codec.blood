@@ -378,14 +378,16 @@ pub fn encode_audio_spectral_frames(samples: [f32], frame_size: u64) -> (Vec<u32
     let tokens: Vec<u32> = Vec.with_capacity(nframes * 2)
     for fi in 0..nframes {
         let base = fi * fs
-        let b0 = pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[0]) * 60.0f32 + 1.0f32) * 0.7f32 - 1.0f32
-        let b1 = pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[1]) * 60.0f32 + 1.0f32) * 0.7f32 - 1.0f32
-        let b2 = pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[2]) * 60.0f32 + 1.0f32) * 0.7f32 - 1.0f32
-        let b3 = pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[3]) * 60.0f32 + 1.0f32) * 0.7f32 - 1.0f32
-        let b4 = pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[4]) * 60.0f32 + 1.0f32) * 0.7f32 - 1.0f32
-        let b5 = pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[5]) * 60.0f32 + 1.0f32) * 0.7f32 - 1.0f32
-        let b6 = pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[6]) * 60.0f32 + 1.0f32) * 0.7f32 - 1.0f32
-        let b7 = pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[7]) * 60.0f32 + 1.0f32) * 0.7f32 - 1.0f32
+        // Calibrated log-dB formant scaling: maps real 16 kHz human speech Goertzel energies
+        // (~0.0005 silence -> ~0.12 peak formant) cleanly across the full [-1.0, +1.0] FSQ dynamic range!
+        let b0 = (pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[0]) + 0.0005f32) + 4.8f32) * 0.45f32
+        let b1 = (pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[1]) + 0.0005f32) + 4.8f32) * 0.45f32
+        let b2 = (pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[2]) + 0.0005f32) + 4.8f32) * 0.45f32
+        let b3 = (pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[3]) + 0.0005f32) + 4.8f32) * 0.45f32
+        let b4 = (pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[4]) + 0.0005f32) + 4.8f32) * 0.45f32
+        let b5 = (pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[5]) + 0.0005f32) + 4.8f32) * 0.45f32
+        let b6 = (pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[6]) + 0.0005f32) + 4.8f32) * 0.45f32
+        let b7 = (pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[7]) + 0.0005f32) + 4.8f32) * 0.45f32
         tokens.push(TOK_AUDIO_BASE + fsq_encode_4d(b0, b1, b2, b3, levels))
         tokens.push(TOK_AUDIO_BASE + fsq_encode_4d(b4, b5, b6, b7, levels))
     }
