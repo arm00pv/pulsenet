@@ -116,7 +116,7 @@ priv fn handle_health(srv: PulseServer) -> HttpResponse {
         .None => srv.qmodel.cfg.vocab_size
     }
     let out = std.bytes.Bytes.with_capacity(320)
-    out.push_str("{\"status\":\"ok\",\"engine\":\"pulsenet\",\"arch\":\"Tri-LDS-v5-Hybrid-1.58bit\",\"version\":\"1.2.0\",\"model\":")
+    out.push_str("{\"status\":\"ok\",\"engine\":\"pulsenet\",\"arch\":\"Tri-LDS-v5-Hybrid-1.58bit\",\"version\":\"1.2.1\",\"model\":")
     pulsenet.bitlinear.push_json_str(mut out, srv.model_label)
     out.push_str(",\"vocab_size\":")
     out.push_u64(v_sz)
@@ -550,7 +550,7 @@ priv fn write_http_response(fd: std.os.Fd, resp: HttpResponse, keep_alive: bool)
     out.push_str(resp.content_type)
     out.push_str("\r\nContent-Length: ")
     out.push_u64(resp.body.len())
-    out.push_str("\r\nX-PulseNet-Version: 1.2.0")
+    out.push_str("\r\nX-PulseNet-Version: 1.2.1")
     if keep_alive {
         out.push_str("\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
     } else {

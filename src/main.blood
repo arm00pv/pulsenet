@@ -217,7 +217,7 @@ pub fn main() -> u8 {
                 print_usage()?
             } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
                 let abi = pulsenet.ffi.pulsenet_version_abi()
-                print_line("pulsenet 1.2.0 (abi=${abi}, 5.5x Pure-Blood BitLinear + OpenAI MRL /v1/embeddings + Dual-GPU BEIR + SIMD Edge)")?
+                print_line("pulsenet 1.2.1 (abi=${abi}, 5.5x Pure-Blood BitLinear + OpenAI MRL /v1/embeddings + Dual-GPU BEIR + Bundled SIMD Edge)")?
             } else if cmd == "embed" {
                 let model_path = "model.pnet"
                 let tok_path = ""

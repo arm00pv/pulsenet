@@ -28,6 +28,7 @@ jobs:
           mkdir -p dist/pkg
           blood build pulsenet.cli.main -o dist/pkg/pulsenet
           blood build pulsenet --emit cdylib --emit-header dist/pkg/pulsenet.h -o dist/pkg/libpulsenet.so
+          gcc -O3 -mavx2 -mfma -pthread c_integration/pulsenet_edge_runner.c -lm -o dist/pkg/pulsenet-edge
           cp README.md LICENSE dist/pkg/
           ARCHIVE="pulsenet-${GITHUB_REF_NAME}-linux-x86_64.tar.gz"
           tar -czf "dist/${ARCHIVE}" -C dist/pkg .
@@ -58,6 +59,7 @@ jobs:
           mkdir -p dist/pkg
           blood build pulsenet.cli.main -o dist/pkg/pulsenet
           blood build pulsenet --emit cdylib --emit-header dist/pkg/pulsenet.h -o dist/pkg/libpulsenet.so
+          gcc -O3 -march=armv8-a -pthread c_integration/pulsenet_edge_runner.c -lm -o dist/pkg/pulsenet-edge
           cp README.md LICENSE dist/pkg/
           ARCHIVE="pulsenet-${GITHUB_REF_NAME}-linux-arm64.tar.gz"
           tar -czf "dist/${ARCHIVE}" -C dist/pkg .
@@ -88,6 +90,7 @@ jobs:
           mkdir -p dist/pkg
           blood build pulsenet.cli.main -o dist/pkg/pulsenet
           blood build pulsenet --emit cdylib --emit-header dist/pkg/pulsenet.h -o dist/pkg/libpulsenet.dylib
+          clang -O3 -pthread c_integration/pulsenet_edge_runner.c -lm -o dist/pkg/pulsenet-edge
           cp README.md LICENSE dist/pkg/
           ARCHIVE="pulsenet-${GITHUB_REF_NAME}-macos-arm64.tar.gz"
           tar -czf "dist/${ARCHIVE}" -C dist/pkg .
@@ -121,6 +124,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist\pkg | Out-Null
           blood build pulsenet.cli.main -o dist\pkg\pulsenet.exe
           blood build pulsenet --emit cdylib --emit-header dist\pkg\pulsenet.h -o dist\pkg\pulsenet.dll
+          clang -O3 -mavx2 -mfma c_integration\pulsenet_edge_runner.c -lws2_32 -o dist\pkg\pulsenet-edge.exe
           Copy-Item README.md, LICENSE dist\pkg\
           $archive = "pulsenet-$($env:GITHUB_REF_NAME)-windows-x86_64.zip"
           Compress-Archive -Path dist\pkg\* -DestinationPath "dist\$archive" -Force
