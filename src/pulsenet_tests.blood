@@ -72,10 +72,20 @@ test "server: Neural Lab HTTP endpoints (/health, /stats, /v1/train, /v1/generat
         "{\"prompt\":\"hello \",\"k\":5,\"ternary\":true}",
     )
     assert dr.status == 200 && dr.body.contains("\"draft_tokens\":[") && dr.body.contains("\"draft_text\":")
+
+    let oai_m = pulsenet.server.handle_request(mut srv, "GET", "/v1/models", "")
+    assert oai_m.status == 200 && oai_m.body.contains("\"object\":\"list\"")
+    let oai_c = pulsenet.server.handle_request(
+        mut srv,
+        "POST",
+        "/v1/chat/completions",
+        "{\"model\":\"pulse-code\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hello \"}]}",
+    )
+    assert oai_c.status == 200 && oai_c.body.contains("\"chat.completion\"") && oai_c.body.contains("\"kv_cache_bytes\":0")
 }
 
 test "ffi: zero-Unsafe C-ABI exports match BitLinear ternary ops and BLAKE3 signing" {
-    assert pulsenet.ffi.pulsenet_version_abi() == 800
+    assert pulsenet.ffi.pulsenet_version_abi() == 900
     assert pulsenet.ffi.pulsenet_state_bytes(2, 32, 4) == 2048
     let trits: Vec<i8> = [1i8, -1i8, 0i8, 1i8]
     let packed: Vec<u8> = [0u8, 0u8]

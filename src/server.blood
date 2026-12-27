@@ -116,7 +116,7 @@ priv fn handle_health(srv: PulseServer) -> HttpResponse {
         .None => srv.qmodel.cfg.vocab_size
     }
     let out = std.bytes.Bytes.with_capacity(320)
-    out.push_str("{\"status\":\"ok\",\"engine\":\"pulsenet\",\"arch\":\"Tri-LDS-v5-Hybrid-1.58bit\",\"version\":\"0.8.0\",\"model\":")
+    out.push_str("{\"status\":\"ok\",\"engine\":\"pulsenet\",\"arch\":\"Tri-LDS-v5-Hybrid-1.58bit\",\"version\":\"0.9.0\",\"model\":")
     pulsenet.bitlinear.push_json_str(mut out, srv.model_label)
     out.push_str(",\"vocab_size\":")
     out.push_u64(v_sz)
@@ -138,7 +138,7 @@ priv fn handle_stats(srv: PulseServer) -> HttpResponse {
     let pnet_bytes = pulsenet.model.serialize_pnet(srv.qmodel).len()
     let st_bytes = pulsenet.model.PulseState.new(srv.model.cfg).state_bytes()
     let out = std.bytes.Bytes.with_capacity(420)
-    out.push_str("{\"engine\":\"pulsenet\",\"arch\":\"Tri-LDS v5 (BloodTok BPE + 1.58-bit Liquid-Delta + Learned .pcodec + Persistent .pstate)\",\"version\":\"0.8.0\",\"vocab_size\":")
+    out.push_str("{\"engine\":\"pulsenet\",\"arch\":\"Tri-LDS v5 (OpenAI API + BloodTok BPE + 1.58-bit Liquid-Delta + Persistent .pstate)\",\"version\":\"0.9.0\",\"vocab_size\":")
     out.push_u64(srv.model.cfg.vocab_size)
     out.push_str(",\"d_model\":")
     out.push_u64(srv.model.cfg.d_model)
@@ -345,6 +345,64 @@ priv fn handle_state_reset(mut srv: PulseServer) -> HttpResponse {
     json_ok("{\"reset\":true,\"steps\":0}")
 }
 
+priv fn handle_openai_models(srv: PulseServer) -> HttpResponse {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"object\":\"list\",\"data\":[{\"id\":")
+    pulsenet.bitlinear.push_json_str(mut out, srv.model_label)
+    out.push_str(",\"object\":\"model\",\"owned_by\":\"pulsenet-native-blood\"}]}")
+    json_ok(out.to_str() ?? "{}")
+}
+
+/// Drop-in OpenAI-compatible `POST /v1/chat/completions` endpoint so ANY OpenAI SDK, IDE, or `ZapD`
+/// can talk directly to a live 1.58-bit `PulseNet` model with `O(1)` RAM and anti-loop repetition penalty!
+priv fn handle_openai_chat(mut srv: PulseServer, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let parsed: Option<(str, u64, f64, str)> = try {
+        let model_req = cur.str_or("model", srv.model_label)?
+        let max_tok = cur.u64_or("max_tokens", 48)?
+        let rep_pen = cur.f64_or("repetition_penalty", 1.18)?
+        let last_msg = ""
+        if cur.opt_field("messages")? is .Some(arr) {
+            let iter = arr
+            while iter.next_elem()? is .Some(msg) {
+                let c = msg.str_or("content", "")?
+                if !c.is_empty() { last_msg = c }
+            }
+        }
+        Option<(str, u64, f64, str)>.Some((last_msg, max_tok, rep_pen, model_req))
+    } catch {
+        std.json.Bad { .. } => Option<(str, u64, f64, str)>.None
+    }
+    let Some(inp) = parsed else {
+        return json_err(400, "Invalid OpenAI chat JSON: expected {\"messages\":[{\"role\":\"user\",\"content\":\"...\"}]}")
+    }
+    let pids = encode_text(srv, inp.0)
+    if pids.is_empty() { return json_err(400, "Empty user message content.") }
+    let safe_max = std.num.min(256u64, std.num.max(1u64, inp.1))
+    let st = pulsenet.model.PulseState.new(srv.qmodel.cfg)
+    let gen_ids = pulsenet.model.generate_ternary_with_state_penalized(
+        srv.qmodel, mut st, pids, safe_max, inp.2.to_f32(),
+    )
+    srv.tokens_generated_total += gen_ids.len()
+    let reply = decode_ids(srv, gen_ids)
+
+    let out = std.bytes.Bytes.with_capacity(reply.len() + 384)
+    out.push_str("{\"id\":\"chatcmpl-pulsenet\",\"object\":\"chat.completion\",\"model\":")
+    pulsenet.bitlinear.push_json_str(mut out, inp.3)
+    out.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+    pulsenet.bitlinear.push_json_str(mut out, reply)
+    out.push_str("},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":")
+    out.push_u64(pids.len())
+    out.push_str(",\"completion_tokens\":")
+    out.push_u64(gen_ids.len())
+    out.push_str(",\"total_tokens\":")
+    out.push_u64(pids.len() + gen_ids.len())
+    out.push_str("},\"pulsenet\":{\"o1_state_bytes\":")
+    out.push_u64(st.state_bytes())
+    out.push_str(",\"kv_cache_bytes\":0}}")
+    json_ok(out.to_str() ?? "{}")
+}
+
 pub fn handle_request(
     mut srv: PulseServer,
     method: str,
@@ -353,6 +411,8 @@ pub fn handle_request(
 ) -> HttpResponse {
     if method == "GET" && path == "/health" { return handle_health(srv) }
     if method == "GET" && path == "/stats" { return handle_stats(srv) }
+    if method == "GET" && path == "/v1/models" { return handle_openai_models(srv) }
+    if method == "POST" && path == "/v1/chat/completions" { return handle_openai_chat(mut srv, body) }
     if method == "GET" && path == "/v1/state/info" { return handle_state_info(srv) }
     if method == "POST" && path == "/v1/state/reset" { return handle_state_reset(mut srv) }
     if method == "GET" && (path == "/" || path == "/ui") {
@@ -440,7 +500,7 @@ priv fn write_http_response(fd: std.os.Fd, resp: HttpResponse, keep_alive: bool)
     out.push_str(resp.content_type)
     out.push_str("\r\nContent-Length: ")
     out.push_u64(resp.body.len())
-    out.push_str("\r\nX-PulseNet-Version: 0.8.0")
+    out.push_str("\r\nX-PulseNet-Version: 0.9.0")
     if keep_alive {
         out.push_str("\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
     } else {
@@ -465,7 +525,7 @@ pub fn serve_http(
     defer std.sys.Net.close_quiet(move listener)
 
     let st_bytes = srv.live_state.state_bytes()
-    std.sys.Stdio.write_out("PulseNet v0.8.0 Specialist Trilogy + BloodTok BPE + Persistent .pstate Lab (Blood Native) on http://127.0.0.1:${port}\n")?
+    std.sys.Stdio.write_out("PulseNet v0.9.0 OpenAI-Compatible 1.58-bit Tri-LDS Server + BloodTok BPE (Blood Native) on http://127.0.0.1:${port}\n")?
     std.sys.Stdio.write_out("  Neural Lab UI : http://127.0.0.1:${port}/ui\n")?
     std.sys.Stdio.write_out("  Active Model  : ${srv.model_label} (vocab=${srv.qmodel.cfg.vocab_size}, d=${srv.qmodel.cfg.d_model}, L=${srv.qmodel.cfg.n_layers}, H=${srv.qmodel.cfg.n_heads}, O(1) state=${st_bytes}B)\n")?
 

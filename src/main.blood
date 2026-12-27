@@ -216,7 +216,7 @@ pub fn main() -> u8 {
                 print_usage()?
             } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
                 let abi = pulsenet.ffi.pulsenet_version_abi()
-                print_line("pulsenet 0.8.0 (abi=${abi}, Blood native Specialist Trilogy + ARM NEON + BloodTok BPE + Static ONNX)")?
+                print_line("pulsenet 0.9.0 (abi=${abi}, Blood native OpenAI /v1/chat/completions + Specialist Trilogy + ARM NEON + BloodTok BPE)")?
             } else if cmd == "codec-bench" {
                 run_codec_bench(as_json)?
             } else if cmd == "codec-eval" {

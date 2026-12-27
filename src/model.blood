@@ -552,13 +552,14 @@ pub fn generate_ternary(qm: TernaryPulseModel, prompt_ids: [u32], max_new_tokens
     generate_ternary_with_state(qm, mut st, prompt_ids, max_new_tokens)
 }
 
-/// Generate tokens using an existing persistent `PulseState` (`O(1)` fast-weight online memory),
-/// updating `st` in-place so the model remembers new context across calls & `.pstate` restarts!
-pub fn generate_ternary_with_state(
+/// Generate tokens using an existing persistent `PulseState` (`O(1)` fast-weight online memory)
+/// with lightweight recent-token repetition penalty (`rep_penalty > 1.0`) to eliminate degenerate loops!
+pub fn generate_ternary_with_state_penalized(
     qm: TernaryPulseModel,
     mut st: PulseState,
     prompt_ids: [u32],
     max_new_tokens: u64,
+    rep_penalty: f32,
 ) -> Vec<u32> {
     let out: Vec<u32> = Vec.with_capacity(max_new_tokens)
     if prompt_ids.is_empty() { return out }
@@ -567,11 +568,32 @@ pub fn generate_ternary_with_state(
         last_logits = forward_step_ternary(qm, mut st, prompt_ids[i])
     }
     for _ in 0..max_new_tokens {
+        if rep_penalty > 1.0f32 && !out.is_empty() {
+            let win_start = if out.len() > 16 { out.len() - 16 } else { 0 }
+            for j in win_start..out.len() {
+                let tid = out[j].to_u64()
+                if tid < last_logits.len() {
+                    let v = last_logits[tid]
+                    last_logits[tid] = if v > 0.0f32 { v / rep_penalty } else { v * rep_penalty }
+                }
+            }
+        }
         let next_tok = argmax_logit(last_logits)
         out.push(next_tok)
         last_logits = forward_step_ternary(qm, mut st, next_tok)
     }
     out
+}
+
+/// Generate tokens using an existing persistent `PulseState` (`O(1)` fast-weight online memory),
+/// updating `st` in-place so the model remembers new context across calls & `.pstate` restarts!
+pub fn generate_ternary_with_state(
+    qm: TernaryPulseModel,
+    mut st: PulseState,
+    prompt_ids: [u32],
+    max_new_tokens: u64,
+) -> Vec<u32> {
+    generate_ternary_with_state_penalized(qm, mut st, prompt_ids, max_new_tokens, 1.0f32)
 }
 
 pub fn bytes_to_ids(text: str) -> Vec<u32> {

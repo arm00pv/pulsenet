@@ -1,10 +1,10 @@
 namespace pulsenet.ffi
 
-// Zero-`std.Unsafe` C-ABI Exports for PulseNet v0.8.0 (`pulsenet.dll` / `libpulsenet.so` / `libpulsenet.dylib`).
+// Zero-`std.Unsafe` C-ABI Exports for PulseNet v0.9.0 (`pulsenet.dll` / `libpulsenet.so` / `libpulsenet.dylib`).
 
 @export("pulsenet_version_abi")
 pub fn pulsenet_version_abi() -> u32 {
-    800
+    900
 }
 
 @export("pulsenet_state_bytes")
