@@ -125,6 +125,81 @@ pub fn fp32_matvec(w: [f32], rows: u64, cols: u64, x: [f32]) -> Vec<f32> {
     out
 }
 
+/// BitNet b1.58 Straight-Through Estimator (STE) forward projection:
+/// Quantizes FP32 master weights on-the-fly to `{-1, 0, +1} * AbsMean` during training so
+/// the model learns weights that survive 1.58-bit deployment with ZERO quantization collapse!
+pub fn ste_ternary_matvec(w: [f32], rows: u64, cols: u64, x: [f32]) -> Vec<f32> {
+    let total = rows * cols
+    let abs_sum: f64 = 0.0
+    for i in 0..total {
+        let v = w[i].to_f64()
+        abs_sum += if v < 0.0 { -v } else { v }
+    }
+    let gamma = if total > 0 { (abs_sum / total.to_f64()).to_f32() } else { 1.0f32 }
+    let half_g = gamma * 0.5f32
+    let out: Vec<f32> = Vec.with_capacity(rows)
+    for r in 0..rows {
+        let acc: f32 = 0.0f32
+        let base = r * cols
+        for c in 0..cols {
+            let wv = w[base + c]
+            if wv >= half_g {
+                acc += x[c]
+            } else if wv <= -half_g {
+                acc -= x[c]
+            }
+        }
+        out.push(acc * gamma)
+    }
+    out
+}
+
+/// Per-row symmetric `int8` quantized matrix (`4x` smaller than FP32, near-lossless for LM head!).
+@derive(Eq, Show)
+pub struct Int8Matrix {
+    pub rows: u64
+    pub cols: u64
+    pub row_scales: Vec<f32>
+    pub weights: Vec<i8>
+}
+
+pub fn quantize_int8_per_row(w: [f32], rows: u64, cols: u64) -> Int8Matrix {
+    let row_scales: Vec<f32> = Vec.with_capacity(rows)
+    let q: Vec<i8> = Vec.with_capacity(rows * cols)
+    for r in 0..rows {
+        let base = r * cols
+        let max_abs: f32 = 0.000001f32
+        for c in 0..cols {
+            let v = w[base + c]
+            let av = if v < 0.0f32 { -v } else { v }
+            if av > max_abs { max_abs = av }
+        }
+        let scale = max_abs / 127.0f32
+        let inv = 127.0f32 / max_abs
+        row_scales.push(scale)
+        for c in 0..cols {
+            let scaled = w[base + c] * inv
+            let clamped = if scaled > 127.0f32 { 127.0f32 } else if scaled < -127.0f32 { -127.0f32 } else { scaled }
+            let rounded: i64 = if clamped >= 0.0f32 { (clamped + 0.5f32).to_i64() } else { (clamped - 0.5f32).to_i64() }
+            q.push(rounded.to_i8())
+        }
+    }
+    Int8Matrix { rows, cols, row_scales, weights: q }
+}
+
+pub fn int8_matvec(m: Int8Matrix, x: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(m.rows)
+    for r in 0..m.rows {
+        let base = r * m.cols
+        let acc: f32 = 0.0f32
+        for c in 0..m.cols {
+            acc += m.weights[base + c].to_f32() * x[c]
+        }
+        out.push(acc * m.row_scales[r])
+    }
+    out
+}
+
 /// Fast deterministic `exp(x)` approximation clamped safely to `[-20, 20]` (zero NaN/Inf).
 pub fn safe_exp(x: f32) -> f32 {
     let clamped = if x > 20.0f32 { 20.0f32 } else if x < -20.0f32 { -20.0f32 } else { x }

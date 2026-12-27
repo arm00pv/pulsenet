@@ -1,24 +1,24 @@
 namespace pulsenet.ffi
 
-// Zero-`std.Unsafe` C-ABI Exports for PulseNet (`pulsenet.dll` / `libpulsenet.so` / `libpulsenet.dylib`).
+// Zero-`std.Unsafe` C-ABI Exports for PulseNet v0.2.0 (`pulsenet.dll` / `libpulsenet.so` / `libpulsenet.dylib`).
 
 @export("pulsenet_version_abi")
 pub fn pulsenet_version_abi() -> u32 {
-    100
+    200
 }
 
 @export("pulsenet_state_bytes")
-pub fn pulsenet_state_bytes(n_layers: u64, d_model: u64) -> u64 {
-    n_layers * d_model * d_model * 4
+pub fn pulsenet_state_bytes(n_layers: u64, d_model: u64, n_heads: u64) -> u64 {
+    let h = std.num.max(1u64, n_heads)
+    let hd = std.num.max(1u64, d_model / h)
+    n_layers * h * hd * hd * 4
 }
 
 @export("pulsenet_pack_trits")
 pub fn pulsenet_pack_trits(trits: [i8], mut out_bytes: [u8]) -> u64 {
     let packed = pulsenet.bitlinear.pack_trits(trits)
     let n = std.num.min(packed.len(), out_bytes.len())
-    for i in 0..n {
-        out_bytes[i] = packed[i]
-    }
+    for i in 0..n { out_bytes[i] = packed[i] }
     n
 }
 
@@ -26,9 +26,7 @@ pub fn pulsenet_pack_trits(trits: [i8], mut out_bytes: [u8]) -> u64 {
 pub fn pulsenet_unpack_trits(packed: [u8], count: u64, mut out_trits: [i8]) -> u64 {
     let trits = pulsenet.bitlinear.unpack_trits(packed, count)
     let n = std.num.min(trits.len(), out_trits.len())
-    for i in 0..n {
-        out_trits[i] = trits[i]
-    }
+    for i in 0..n { out_trits[i] = trits[i] }
     n
 }
 
@@ -44,4 +42,13 @@ pub fn pulsenet_bitlinear_dot(packed_row: [u8], x: [f32], scale: f32) -> f32 {
         else if code == 2u8 { acc -= x[c] }
     }
     acc * scale
+}
+
+/// Compute a 32-byte BLAKE3-256 digest over `payload` so Python GPU trainers can sign `.pnet` v2 files directly!
+@export("pulsenet_blake3_256")
+pub fn pulsenet_blake3_256(payload: [u8], mut out_digest: [u8]) -> u64 {
+    let digest = std.hash.blake3(payload)
+    let n = std.num.min(32u64, out_digest.len())
+    for i in 0..n { out_digest[i] = digest[i] }
+    n
 }

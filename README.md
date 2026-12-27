@@ -1,8 +1,13 @@
-# PulseNet (`v0.1.0`) — 1.58-bit Ternary Liquid-Delta State-Space Non-Transformer AI Architecture
+# PulseNet (`v0.2.0`) — Multi-Head 1.58-bit Ternary Liquid-Delta Non-Transformer AI Architecture
 
-**100% Native [Blood](https://blood-lang.org/) (`v0.0.24`)** • **Zero Transformers / Zero KV Cache** • **Zero External Dependencies** • **Zero `std.Unsafe`** • **Formally Verified (`pkg/verify`, 450 trials)**
+**100% Native [Blood](https://blood-lang.org/) (`v0.0.24`)** • **Zero Transformers / Zero KV Cache** • **AMD RX 9060 XT / CUDA GPU -> Raspberry Pi 4 ARM64 Pipeline** • **Zero `std.Unsafe`** • **Formally Verified (`pkg/verify`, 450 trials)**
 
-PulseNet (**Tri-LDS**) is Pillar #5 of the native Blood AI stack alongside **[ZapD](https://github.com/arm00pv/zapd)**, **[VaultIR](https://github.com/arm00pv/vaultir)**, **[CageMCP](https://github.com/arm00pv/cagemcp)**, and **[BloodTok](https://github.com/arm00pv/bloodtok)**.
+PulseNet (**Tri-LDS v2**) is Pillar #5 of the native Blood AI stack alongside **[ZapD](https://github.com/arm00pv/zapd)**, **[VaultIR](https://github.com/arm00pv/vaultir)**, **[CageMCP](https://github.com/arm00pv/cagemcp)**, and **[BloodTok](https://github.com/arm00pv/bloodtok)**.
+
+## What's New in `v0.2.0` (`Tri-LDS v2`)
+- **Multi-Head Gated Liquid-Delta Recurrence (`n_heads`):** Splits fast-weight state into `H` multi-scale heads (`H×` less O(1) state RAM, `H×` faster per step, long-term + local syntax specialization).
+- **BitNet b1.58 Quantization-Aware Training (`STE`) + Full `AdamW` + Per-Row `int8` LM Head:** Eliminates post-training quantization collapse — deployed 1.58-bit ternary inference now matches FP32 STE perplexity!
+- **GPU -> Edge Pipeline (`python/train_gpu_export_pnet.py` + `notebooks/PulseNet_GPU_Train.ipynb`):** Train on an **AMD RX 9060 XT** (ROCm / DirectML) or **Google Colab GPU**, export a BLAKE3-verified `.pnet` v2 checkpoint, and run multiplication-free 1.58-bit inference natively on Windows, Linux, macOS, or **ARM64 Raspberry Pi 4** (`pulsenet-v0.2.0-linux-arm64.tar.gz`)!
 
 ## What Makes `Tri-LDS` Architecturally Different
 Every `PulseBlock` unifies three post-transformer ideas into a single multiplication-free (in ternary inference) recurrence:

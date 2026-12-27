@@ -37,7 +37,7 @@ def _default_lib_candidates() -> list[Path]:
 
 
 class PulseBridge:
-    """In-process native Blood 1.58-bit BitLinear FFI bridge."""
+    """In-process native Blood 1.58-bit BitLinear & BLAKE3 FFI bridge."""
 
     def __init__(self, lib_path: Optional[str | Path] = None) -> None:
         if lib_path is not None:
@@ -55,7 +55,7 @@ class PulseBridge:
         self._lib.pulsenet_version_abi.argtypes = []
         self._lib.pulsenet_version_abi.restype = ctypes.c_uint32
 
-        self._lib.pulsenet_state_bytes.argtypes = [ctypes.c_uint64, ctypes.c_uint64]
+        self._lib.pulsenet_state_bytes.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64]
         self._lib.pulsenet_state_bytes.restype = ctypes.c_uint64
 
         self._lib.pulsenet_pack_trits.argtypes = [
@@ -84,11 +84,19 @@ class PulseBridge:
         ]
         self._lib.pulsenet_bitlinear_dot.restype = ctypes.c_float
 
+        self._lib.pulsenet_blake3_256.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_size_t,
+        ]
+        self._lib.pulsenet_blake3_256.restype = ctypes.c_uint64
+
     def version_abi(self) -> int:
         return int(self._lib.pulsenet_version_abi())
 
-    def state_bytes(self, n_layers: int, d_model: int) -> int:
-        return int(self._lib.pulsenet_state_bytes(int(n_layers), int(d_model)))
+    def state_bytes(self, n_layers: int, d_model: int, n_heads: int = 4) -> int:
+        return int(self._lib.pulsenet_state_bytes(int(n_layers), int(d_model), int(n_heads)))
 
     def pack_trits(self, trits: List[int]) -> bytes:
         n = len(trits)
@@ -109,6 +117,11 @@ class PulseBridge:
         x_arr = (ctypes.c_float * max(len(x), 1))(*x)
         return float(self._lib.pulsenet_bitlinear_dot(p_arr, len(packed_row), x_arr, len(x), float(scale)))
 
+    def blake3_256(self, payload: bytes) -> bytes:
+        out_arr = (ctypes.c_uint8 * 32)()
+        self._lib.pulsenet_blake3_256(payload, len(payload), out_arr, 32)
+        return bytes(out_arr[:32])
+
 
 _DEFAULT_BRIDGE: Optional[PulseBridge] = None
 
@@ -124,8 +137,8 @@ def version_abi() -> int:
     return _bridge().version_abi()
 
 
-def state_bytes(n_layers: int, d_model: int) -> int:
-    return _bridge().state_bytes(n_layers, d_model)
+def state_bytes(n_layers: int, d_model: int, n_heads: int = 4) -> int:
+    return _bridge().state_bytes(n_layers, d_model, n_heads)
 
 
 def pack_trits(trits: List[int]) -> bytes:
@@ -138,3 +151,7 @@ def unpack_trits(packed: bytes, count: int) -> List[int]:
 
 def bitlinear_dot(packed_row: bytes, x: List[float], scale: float = 1.0) -> float:
     return _bridge().bitlinear_dot(packed_row, x, scale)
+
+
+def blake3_256(payload: bytes) -> bytes:
+    return _bridge().blake3_256(payload)

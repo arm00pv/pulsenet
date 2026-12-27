@@ -39,6 +39,36 @@ jobs:
             dist/pulsenet-*-linux-x86_64.tar.gz
             dist/pulsenet-*-linux-x86_64.tar.gz.sha256
 
+  build-linux-arm64:
+    name: Build Linux ARM64 Archive (Raspberry Pi 4 / ARM64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          curl --retry 5 --retry-delay 2 --retry-all-errors -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.24 || sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build Archive
+        run: |
+          blood pkg lock
+          blood check --all-errors
+          blood lint
+          blood test
+          mkdir -p dist/pkg
+          blood build pulsenet.cli.main -o dist/pkg/pulsenet
+          blood build pulsenet --emit cdylib --emit-header dist/pkg/pulsenet.h -o dist/pkg/libpulsenet.so
+          cp README.md LICENSE dist/pkg/
+          ARCHIVE="pulsenet-${GITHUB_REF_NAME}-linux-arm64.tar.gz"
+          tar -czf "dist/${ARCHIVE}" -C dist/pkg .
+          (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-arm64
+          path: |
+            dist/pulsenet-*-linux-arm64.tar.gz
+            dist/pulsenet-*-linux-arm64.tar.gz.sha256
+
   build-macos:
     name: Build macOS arm64 Archive
     runs-on: macos-15
@@ -105,7 +135,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-linux, build-macos, build-windows]
+    needs: [build-linux, build-linux-arm64, build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8

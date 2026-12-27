@@ -71,8 +71,10 @@ priv fn push_f32_3dp(mut out: std.bytes.Bytes, v: f32) {
 priv fn handle_health(srv: PulseServer) -> HttpResponse {
     let st_bytes = pulsenet.model.PulseState.new(srv.model.cfg).state_bytes()
     let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("{\"status\":\"ok\",\"engine\":\"pulsenet\",\"arch\":\"Tri-LDS-1.58bit\",\"version\":\"0.1.0\",\"params\":")
+    out.push_str("{\"status\":\"ok\",\"engine\":\"pulsenet\",\"arch\":\"Tri-LDS-v2-MultiHead-1.58bit\",\"version\":\"0.2.0\",\"params\":")
     out.push_u64(srv.model.param_count())
+    out.push_str(",\"n_heads\":")
+    out.push_u64(srv.model.cfg.n_heads)
     out.push_str(",\"o1_state_bytes\":")
     out.push_u64(st_bytes)
     out.push_str(",\"kv_cache_bytes\":0}")
@@ -83,14 +85,16 @@ priv fn handle_stats(srv: PulseServer) -> HttpResponse {
     let params = srv.model.param_count()
     let fp32_bytes = params * 4
     let pnet_bytes = pulsenet.model.serialize_pnet(srv.qmodel).len()
-    let st_bytes = srv.model.cfg.n_layers * srv.model.cfg.d_model * srv.model.cfg.d_model * 4
-    let out = std.bytes.Bytes.with_capacity(384)
-    out.push_str("{\"engine\":\"pulsenet\",\"arch\":\"Tri-LDS (1.58-bit Ternary Liquid-Delta SSM)\",\"version\":\"0.1.0\",\"vocab_size\":")
+    let st_bytes = pulsenet.model.PulseState.new(srv.model.cfg).state_bytes()
+    let out = std.bytes.Bytes.with_capacity(420)
+    out.push_str("{\"engine\":\"pulsenet\",\"arch\":\"Tri-LDS v2 (Multi-Head 1.58-bit Ternary Liquid-Delta + int8 LM Head)\",\"version\":\"0.2.0\",\"vocab_size\":")
     out.push_u64(srv.model.cfg.vocab_size)
     out.push_str(",\"d_model\":")
     out.push_u64(srv.model.cfg.d_model)
     out.push_str(",\"n_layers\":")
     out.push_u64(srv.model.cfg.n_layers)
+    out.push_str(",\"n_heads\":")
+    out.push_u64(srv.model.cfg.n_heads)
     out.push_str(",\"params\":")
     out.push_u64(params)
     out.push_str(",\"fp32_bytes\":")
@@ -113,33 +117,37 @@ priv fn handle_train(mut srv: PulseServer, body: str) -> HttpResponse {
     let cur = std.json.Cursor.new(body)
     let parsed: Option<(str, u64, f64)> = try {
         let text = cur.str_or("text", "")?
-        let epochs = cur.u64_or("epochs", 20)?
-        let lr = cur.f64_or("lr", 0.35)?
+        let epochs = cur.u64_or("epochs", 35)?
+        let lr = cur.f64_or("lr", 0.08)?
         Option<(str, u64, f64)>.Some((text, epochs, lr))
     } catch {
         std.json.Bad { .. } => Option<(str, u64, f64)>.None
     }
-    let Some(inp) = parsed else { return json_err(400, "Invalid JSON: expected {\"text\":\"...\",\"epochs\":20,\"lr\":0.35}") }
+    let Some(inp) = parsed else { return json_err(400, "Invalid JSON: expected {\"text\":\"...\",\"epochs\":35,\"lr\":0.08}") }
     let ids = pulsenet.model.bytes_to_ids(inp.0)
     if ids.len() < 2 { return json_err(400, "Training text must be at least 2 bytes.") }
     let safe_epochs = std.num.min(200u64, std.num.max(1u64, inp.1))
     let rep = pulsenet.model.train_epochs(mut srv.model, ids, safe_epochs, inp.2.to_f32())
     srv.qmodel = srv.model.quantize_ternary()
     srv.train_steps_total += safe_epochs
-    srv.last_loss = rep.final_loss
+    srv.last_loss = rep.ternary_loss
 
     let pnet_bytes = pulsenet.model.serialize_pnet(srv.qmodel).len()
-    let out = std.bytes.Bytes.with_capacity(256)
+    let out = std.bytes.Bytes.with_capacity(320)
     out.push_str("{\"epochs\":")
     out.push_u64(rep.steps)
     out.push_str(",\"initial_loss\":")
     push_f32_3dp(mut out, rep.initial_loss)
     out.push_str(",\"final_loss\":")
     push_f32_3dp(mut out, rep.final_loss)
+    out.push_str(",\"ternary_loss\":")
+    push_f32_3dp(mut out, rep.ternary_loss)
     out.push_str(",\"initial_ppl\":")
     push_f32_3dp(mut out, rep.initial_ppl)
     out.push_str(",\"final_ppl\":")
     push_f32_3dp(mut out, rep.final_ppl)
+    out.push_str(",\"ternary_ppl\":")
+    push_f32_3dp(mut out, rep.ternary_ppl)
     out.push_str(",\"ternary_pnet_bytes\":")
     out.push_u64(pnet_bytes)
     out.push_byte('}')
@@ -220,7 +228,7 @@ priv fn handle_draft(mut srv: PulseServer, body: str) -> HttpResponse {
 }
 
 pub fn render_ui_html() -> str {
-    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>PulseNet v0.1.0 — 1.58-bit Liquid-Delta Non-Transformer Neural Lab</title><style>body{margin:0;background:#070d12;color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.5}header{padding:20px 28px;border-bottom:1px solid #16303d;background:linear-gradient(120deg,#081d26,#10261d);display:flex;justify-content:space-between;align-items:center}h1{margin:0;font-size:20px}.badge{background:#064e3b;color:#6ee7b7;border:1px solid #10b981;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600}main{max-width:1160px;margin:24px auto;padding:0 20px;display:grid;gap:16px}.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}.card{background:#0c1720;border:1px solid #1c3140;border-radius:12px;padding:16px}.kpi-v{font-size:24px;font-weight:700;margin-top:4px;color:#34d399}.kpi-l{font-size:11px;color:#8b949e;text-transform:uppercase;letter-spacing:.6px}.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:860px){.grid2{grid-template-columns:1fr}}textarea,input{width:100%;box-sizing:border-box;background:#071018;color:#e6edf3;border:1px solid #233c4d;border-radius:8px;padding:10px;font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:6px 0 10px}button{background:#10b981;color:#04120c;border:none;border-radius:8px;padding:9px 16px;font-weight:700;cursor:pointer}button:hover{background:#059669;color:#fff}pre{background:#060c12;border:1px solid #1b2f3d;border-radius:8px;padding:12px;overflow:auto;font-size:12px;max-height:240px}</style></head><body><header><div><h1>PulseNet <span style=\"color:#34d399\">v0.1.0</span> — 1.58-bit Ternary Liquid-Delta SSM (Non-Transformer)</h1><div style=\"font-size:12px;color:#94a3b8\">Zero KV Cache • O(1) Fast-Weight Delta-Rule Memory • Addition-Only BitLinear • Native Blood</div></div><span class=\"badge\">NON-TRANSFORMER • 0 KV CACHE</span></header><main><section class=\"kpis\"><div class=\"card\"><div class=\"kpi-l\">Parameters</div><div id=\"kPar\" class=\"kpi-v\">0</div></div><div class=\"card\"><div class=\"kpi-l\">FP32 vs 1.58-bit .pnet</div><div id=\"kComp\" class=\"kpi-v\">-</div></div><div class=\"card\"><div class=\"kpi-l\">O(1) State RAM</div><div id=\"kState\" class=\"kpi-v\">0 B</div></div><div class=\"card\"><div class=\"kpi-l\">Last Train Loss</div><div id=\"kLoss\" class=\"kpi-v\">-</div></div></section><section class=\"grid2\"><div class=\"card\"><h3 style=\"margin-top:0\">1. Live Native Blood Training (BPTT + 1.58-bit Quantize)</h3><textarea id=\"trainTxt\" rows=\"4\">PulseNet is a native Blood non-transformer Liquid-Delta model with zero KV cache and 1.58-bit ternary weights!</textarea><button onclick=\"runTrain()\">Train 35 Epochs &amp; Quantize to 1.58-bit</button><pre id=\"trainOut\">Ready to train live on CPU in pure Blood.</pre></div><div class=\"card\"><h3 style=\"margin-top:0\">2. Generate (FP32 vs Addition-Only 1.58-bit Ternary)</h3><input id=\"promptTxt\" value=\"PulseNet is a \"><div style=\"display:flex;gap:8px\"><button onclick=\"runGen(false)\">Generate (FP32)</button><button onclick=\"runGen(true)\" style=\"background:#06b6d4\">Generate (1.58-bit Ternary)</button></div><pre id=\"genOut\">Train first, then generate!</pre></div></section></main><script>async function refresh(){const s=await (await fetch('/stats')).json();document.getElementById('kPar').textContent=s.params.toLocaleString();document.getElementById('kComp').textContent=(s.fp32_bytes/1024).toFixed(1)+'KB -> '+(s.ternary_pnet_bytes/1024).toFixed(1)+'KB';document.getElementById('kState').textContent=(s.o1_state_bytes/1024).toFixed(1)+' KB';document.getElementById('kLoss').textContent=s.last_loss;}async function runTrain(){document.getElementById('trainOut').textContent='Training in native Blood...';const r=await (await fetch('/v1/train',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:document.getElementById('trainTxt').value,epochs:35,lr:0.45})})).json();document.getElementById('trainOut').textContent=JSON.stringify(r,null,2);refresh();}async function runGen(tern){const r=await (await fetch('/v1/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:document.getElementById('promptTxt').value,max_tokens:64,ternary:tern})})).json();document.getElementById('genOut').textContent=JSON.stringify(r,null,2);refresh();}refresh();</script></body></html>"
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>PulseNet v0.2.0 — Multi-Head 1.58-bit Liquid-Delta Neural Lab</title><style>body{margin:0;background:#070d12;color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.5}header{padding:20px 28px;border-bottom:1px solid #16303d;background:linear-gradient(120deg,#081d26,#10261d);display:flex;justify-content:space-between;align-items:center}h1{margin:0;font-size:20px}.badge{background:#064e3b;color:#6ee7b7;border:1px solid #10b981;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600}main{max-width:1160px;margin:24px auto;padding:0 20px;display:grid;gap:16px}.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}.card{background:#0c1720;border:1px solid #1c3140;border-radius:12px;padding:16px}.kpi-v{font-size:24px;font-weight:700;margin-top:4px;color:#34d399}.kpi-l{font-size:11px;color:#8b949e;text-transform:uppercase;letter-spacing:.6px}.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:860px){.grid2{grid-template-columns:1fr}}textarea,input{width:100%;box-sizing:border-box;background:#071018;color:#e6edf3;border:1px solid #233c4d;border-radius:8px;padding:10px;font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:6px 0 10px}button{background:#10b981;color:#04120c;border:none;border-radius:8px;padding:9px 16px;font-weight:700;cursor:pointer}button:hover{background:#059669;color:#fff}pre{background:#060c12;border:1px solid #1b2f3d;border-radius:8px;padding:12px;overflow:auto;font-size:12px;max-height:240px}</style></head><body><header><div><h1>PulseNet <span style=\"color:#34d399\">v0.2.0</span> — Multi-Head 1.58-bit Liquid-Delta SSM (Non-Transformer)</h1><div style=\"font-size:12px;color:#94a3b8\">BitNet STE QAT + AdamW • Multi-Head O(1) Delta Memory • Zero KV Cache • AMD/CUDA GPU -> Pi 4 .pnet v2</div></div><span class=\"badge\">TRI-LDS v2 • 0 KV CACHE</span></header><main><section class=\"kpis\"><div class=\"card\"><div class=\"kpi-l\">Parameters</div><div id=\"kPar\" class=\"kpi-v\">0</div></div><div class=\"card\"><div class=\"kpi-l\">FP32 vs 1.58-bit .pnet</div><div id=\"kComp\" class=\"kpi-v\">-</div></div><div class=\"card\"><div class=\"kpi-l\">Multi-Head O(1) State</div><div id=\"kState\" class=\"kpi-v\">0 B</div></div><div class=\"card\"><div class=\"kpi-l\">1.58-bit Loss</div><div id=\"kLoss\" class=\"kpi-v\">-</div></div></section><section class=\"grid2\"><div class=\"card\"><h3 style=\"margin-top:0\">1. BitNet STE QAT + AdamW Live Training</h3><textarea id=\"trainTxt\" rows=\"4\">PulseNet v2 is a native Blood Multi-Head Liquid-Delta model with zero KV cache and 1.58-bit ternary weights!</textarea><button onclick=\"runTrain()\">Train 45 Epochs (STE QAT + AdamW)</button><pre id=\"trainOut\">Ready to train live on CPU in pure Blood.</pre></div><div class=\"card\"><h3 style=\"margin-top:0\">2. Generate (FP32 STE vs Addition-Only 1.58-bit Ternary)</h3><input id=\"promptTxt\" value=\"PulseNet v2 is \"><div style=\"display:flex;gap:8px\"><button onclick=\"runGen(false)\">Generate (FP32 STE)</button><button onclick=\"runGen(true)\" style=\"background:#06b6d4\">Generate (1.58-bit Ternary)</button></div><pre id=\"genOut\">Train first, then compare FP32 STE vs 1.58-bit Ternary parity!</pre></div></section></main><script>async function refresh(){const s=await (await fetch('/stats')).json();document.getElementById('kPar').textContent=s.params.toLocaleString();document.getElementById('kComp').textContent=(s.fp32_bytes/1024).toFixed(1)+'KB -> '+(s.ternary_pnet_bytes/1024).toFixed(1)+'KB';document.getElementById('kState').textContent=(s.o1_state_bytes/1024).toFixed(1)+' KB ('+s.n_heads+'h)';document.getElementById('kLoss').textContent=s.last_loss;}async function runTrain(){document.getElementById('trainOut').textContent='Training with BitNet STE QAT + AdamW in native Blood...';const r=await (await fetch('/v1/train',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:document.getElementById('trainTxt').value,epochs:45,lr:0.08})})).json();document.getElementById('trainOut').textContent=JSON.stringify(r,null,2);refresh();}async function runGen(tern){const r=await (await fetch('/v1/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:document.getElementById('promptTxt').value,max_tokens:64,ternary:tern})})).json();document.getElementById('genOut').textContent=JSON.stringify(r,null,2);refresh();}refresh();</script></body></html>"
 }
 
 pub fn handle_request(
@@ -315,7 +323,7 @@ priv fn write_http_response(fd: std.os.Fd, resp: HttpResponse, keep_alive: bool)
     out.push_str(resp.content_type)
     out.push_str("\r\nContent-Length: ")
     out.push_u64(resp.body.len())
-    out.push_str("\r\nX-PulseNet-Version: 0.1.0")
+    out.push_str("\r\nX-PulseNet-Version: 0.2.0")
     if keep_alive {
         out.push_str("\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
     } else {
@@ -339,10 +347,10 @@ pub fn serve_http(
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
 
-    let st_bytes = srv.model.cfg.n_layers * srv.model.cfg.d_model * srv.model.cfg.d_model * 4
-    std.sys.Stdio.write_out("PulseNet v0.1.0 Tri-LDS Non-Transformer Neural Lab (Blood Native) on http://127.0.0.1:${port}\n")?
+    let st_bytes = pulsenet.model.PulseState.new(srv.model.cfg).state_bytes()
+    std.sys.Stdio.write_out("PulseNet v0.2.0 Tri-LDS v2 Multi-Head Neural Lab (Blood Native) on http://127.0.0.1:${port}\n")?
     std.sys.Stdio.write_out("  Neural Lab UI : http://127.0.0.1:${port}/ui\n")?
-    std.sys.Stdio.write_out("  Architecture  : 1.58-bit Ternary Liquid-Delta SSM (d=${srv.model.cfg.d_model}, L=${srv.model.cfg.n_layers}, params=${srv.model.param_count()}, O(1) state=${st_bytes}B)\n")?
+    std.sys.Stdio.write_out("  Architecture  : Multi-Head 1.58-bit Liquid-Delta + int8 LM (d=${srv.model.cfg.d_model}, L=${srv.model.cfg.n_layers}, H=${srv.model.cfg.n_heads}, params=${srv.model.param_count()}, O(1) state=${st_bytes}B)\n")?
 
     loop (served: u64 = 0) {
         let client_res = try std.sys.Net.accept(listener)
