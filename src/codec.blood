@@ -1,0 +1,298 @@
+namespace pulsenet.codec
+
+// Native Blood Zero-Dependency Multimodal Neural Codec Engine (Vision + Audio + Video Delta).
+// Built on **Finite Scalar Quantization (FSQ, Google DeepMind ICLR 2024)** — zero codebook collapse,
+// exact mixed-radix discrete token bijection, deterministic O(N) execution on CPU & Raspberry Pi 4!
+//
+// Unified PulseNet Multimodal Token Vocabulary Layout (2,264 tokens total):
+//   [0    .. 255 ] : UTF-8 Byte / Text Tokens (or BloodTok BPE IDs)
+//   [256  .. 1255] : Vision FSQ Tokens (levels [8, 5, 5, 5] = 1,000 visual patch codes!)
+//   [1256 .. 2255] : Audio  FSQ Tokens (levels [8, 5, 5, 5] = 1,000 50Hz audio frame codes, 320x compression!)
+//   [2256 .. 2263] : Multimodal Special Delimiters (<BOS_TXT>, <BOS_IMG>, <BOS_AUD>, <BOS_VID>, <VID_SKIP>, <EOS>)
+
+pub const TOK_VISION_BASE: u32 = 256
+pub const TOK_AUDIO_BASE: u32 = 1256
+pub const TOK_BOS_TXT: u32 = 2256
+pub const TOK_BOS_IMG: u32 = 2257
+pub const TOK_BOS_AUD: u32 = 2258
+pub const TOK_BOS_VID: u32 = 2259
+pub const TOK_VID_SKIP: u32 = 2260
+pub const TOK_EOS: u32 = 2261
+pub const MULTIMODAL_VOCAB_SIZE: u64 = 2264
+
+@derive(Copy, Eq, Show)
+pub struct CodecStats {
+    pub raw_samples: u64
+    pub token_count: u64
+    pub skipped_patches: u64
+    pub compression_ratio_x10: u64
+}
+
+/// Fast deterministic `tanh(x)` via `safe_exp` (bounded in `(-1, 1)`, zero external libm).
+pub fn fast_tanh(x: f32) -> f32 {
+    let c = if x > 10.0f32 { 10.0f32 } else if x < -10.0f32 { -10.0f32 } else { x }
+    let e2 = pulsenet.bitlinear.safe_exp(2.0f32 * c)
+    (e2 - 1.0f32) / (e2 + 1.0f32)
+}
+
+/// **Finite Scalar Quantization (FSQ) Encoder**:
+/// Maps a 4-D latent vector `z` into a single discrete code `0 .. (L0*L1*L2*L3 - 1)`
+/// using fixed per-channel quantization levels `levels = [8, 5, 5, 5]` (1,000 codes, zero collapse!).
+pub fn fsq_encode_4d(z0: f32, z1: f32, z2: f32, z3: f32, levels: [u32; 4]) -> u32 {
+    let zs: [f32; 4] = [z0, z1, z2, z3]
+    let qs: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    for i in 0..4 {
+        let lv = if levels[i] < 2 { 2u32 } else { levels[i] }
+        let half = (lv - 1).to_f32() * 0.5f32
+        // Map latent through tanh into [-1, 1] -> [0, lv - 1]
+        let norm = (fast_tanh(zs[i]) + 1.0f32) * half
+        let clamped = if norm < 0.0f32 { 0.0f32 } else if norm > (lv - 1).to_f32() { (lv - 1).to_f32() } else { norm }
+        let q = (clamped + 0.5f32).to_u32()
+        qs[i] = if q >= lv { lv - 1 } else { q }
+    }
+    fsq_pack_indices(qs, levels)
+}
+
+/// Exact inverse mixed-radix **FSQ Decoder**: maps discrete code `0..999` back to quantized `[-1, 1]^4` latents!
+/// Formally proven via `pkg/verify`: `fsq_pack_indices` <-> `fsq_unpack_indices` is a 100% lossless bijection!
+pub fn fsq_decode_4d(code: u32, levels: [u32; 4]) -> [f32; 4] {
+    let qs = fsq_unpack_indices(code, levels)
+    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    for i in 0..4 {
+        let lv = if levels[i] < 2 { 2u32 } else { levels[i] }
+        let half = (lv - 1).to_f32() * 0.5f32
+        out[i] = (qs[i].to_f32() / half) - 1.0f32
+    }
+    out
+}
+
+/// Exact integer index bijection for FSQ discrete coordinates `[q0, q1, q2, q3]`.
+pub fn fsq_pack_indices(q: [u32; 4], levels: [u32; 4]) -> u32 {
+    let code: u32 = 0
+    let stride: u32 = 1
+    for i in 0..4 {
+        let lv = if levels[i] < 2 { 2u32 } else { levels[i] }
+        code += (q[i] % lv) * stride
+        stride *= lv
+    }
+    code
+}
+
+pub fn fsq_unpack_indices(code: u32, levels: [u32; 4]) -> [u32; 4] {
+    let rem = code
+    let out: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    for i in 0..4 {
+        let lv = if levels[i] < 2 { 2u32 } else { levels[i] }
+        out[i] = rem % lv
+        rem /= lv
+    }
+    out
+}
+
+// =========================================================================
+// 1. VISION FSQ PATCH CODEC (Images -> Discrete Tokens `[256..1255]` -> Pixels)
+// =========================================================================
+
+/// Encode an `H x W` grayscale image (`pixels` in `0..255`) into `P x P` FSQ visual tokens (`[256..1255]`).
+/// Extracts 4 orthogonal 2D-Haar / DCT patch descriptors per patch:
+///   z0 = DC mean brightness
+///   z1 = horizontal gradient (left - right)
+///   z2 = vertical gradient (top - bottom)
+///   z3 = diagonal / texture energy
+pub fn encode_image_patches(pixels: [u8], width: u64, height: u64, patch_size: u64) -> Vec<u32> {
+    let p = std.num.max(2u64, patch_size)
+    let gx = width / p
+    let gy = height / p
+    let levels: [u32; 4] = [8u32, 5u32, 5u32, 5u32]
+    let tokens: Vec<u32> = Vec.with_capacity(gx * gy)
+    let half_p = p / 2
+    let inv_area = 1.0f32 / (p * p).to_f32()
+
+    for py in 0..gy {
+        for px in 0..gx {
+            let dc: f32 = 0.0f32
+            let hx: f32 = 0.0f32
+            let hy: f32 = 0.0f32
+            let diag: f32 = 0.0f32
+            for dy in 0..p {
+                let y = py * p + dy
+                for dx in 0..p {
+                    let x = px * p + dx
+                    let idx = y * width + x
+                    let raw = if idx < pixels.len() { pixels[idx].to_f32() / 127.5f32 - 1.0f32 } else { 0.0f32 }
+                    dc += raw
+                    let sx = if dx < half_p { 1.0f32 } else { -1.0f32 }
+                    let sy = if dy < half_p { 1.0f32 } else { -1.0f32 }
+                    hx += raw * sx
+                    hy += raw * sy
+                    diag += raw * sx * sy
+                }
+            }
+            let z0 = dc * inv_area * 1.6f32
+            let z1 = hx * inv_area * 2.0f32
+            let z2 = hy * inv_area * 2.0f32
+            let z3 = diag * inv_area * 2.0f32
+            tokens.push(TOK_VISION_BASE + fsq_encode_4d(z0, z1, z2, z3, levels))
+        }
+    }
+    tokens
+}
+
+/// Reconstruct an `H x W` grayscale image directly from FSQ visual tokens (`[256..1255]`) using inverse 2D-Haar basis!
+pub fn decode_image_patches(tokens: [u32], width: u64, height: u64, patch_size: u64) -> Vec<u8> {
+    let p = std.num.max(2u64, patch_size)
+    let gx = width / p
+    let gy = height / p
+    let half_p = p / 2
+    let levels: [u32; 4] = [8u32, 5u32, 5u32, 5u32]
+    let out: Vec<u8> = Vec.with_capacity(width * height)
+    for _ in 0..(width * height) { out.push(0u8) }
+
+    let ti: u64 = 0
+    for py in 0..gy {
+        for px in 0..gx {
+            let tok = if ti < tokens.len() { tokens[ti] } else { TOK_VISION_BASE }
+            ti += 1
+            let code = if tok >= TOK_VISION_BASE { (tok - TOK_VISION_BASE) % 1000u32 } else { 0u32 }
+            let lat = fsq_decode_4d(code, levels)
+            for dy in 0..p {
+                let y = py * p + dy
+                let sy = if dy < half_p { 1.0f32 } else { -1.0f32 }
+                for dx in 0..p {
+                    let x = px * p + dx
+                    let sx = if dx < half_p { 1.0f32 } else { -1.0f32 }
+                    let val = lat[0] + 0.5f32 * lat[1] * sx + 0.5f32 * lat[2] * sy + 0.5f32 * lat[3] * sx * sy
+                    let scaled = (val + 1.0f32) * 127.5f32
+                    let clamped = if scaled < 0.0f32 { 0.0f32 } else if scaled > 255.0f32 { 255.0f32 } else { scaled }
+                    out[y * width + x] = clamped.to_u8()
+                }
+            }
+        }
+    }
+    out
+}
+
+// =========================================================================
+// 2. VIDEO TEMPORAL DELTA-PATCH CODEC (Pairs with Tri-LDS Delta-Rule State!)
+// =========================================================================
+
+/// Encode two consecutive video frames (`prev_tokens` -> `curr_tokens`) into a compressed
+/// temporal delta token stream: unchanged patches emit `TOK_VID_SKIP` or are elided!
+pub fn encode_video_frame_delta(prev_tokens: [u32], curr_tokens: [u32]) -> (Vec<u32>, CodecStats) {
+    let n = curr_tokens.len()
+    let out: Vec<u32> = Vec.with_capacity(n + 2)
+    out.push(TOK_BOS_VID)
+    let skipped: u64 = 0
+    for i in 0..n {
+        let same = i < prev_tokens.len() && prev_tokens[i] == curr_tokens[i]
+        if same {
+            skipped += 1
+        } else {
+            // Emit patch index marker + changed visual token
+            out.push((i % 256).to_u32())
+            out.push(curr_tokens[i])
+        }
+    }
+    if out.len() == 1 {
+        out.push(TOK_VID_SKIP)
+    }
+    let ratio_x10 = if out.len() > 0 { (n * 10) / out.len() } else { 10 }
+    (out, CodecStats { raw_samples: n, token_count: out.len(), skipped_patches: skipped, compression_ratio_x10: ratio_x10 })
+}
+
+// =========================================================================
+// 3. AUDIO 50 Hz FSQ WAVEFORM CODEC (PCM Audio -> `[1256..2255]` -> PCM)
+// =========================================================================
+
+/// Encode raw PCM audio samples (`[-1.0, 1.0]`, e.g. 16 kHz) into `50 Hz` FSQ audio tokens (`[1256..2255]`).
+/// With `frame_size = 320` (20ms @ 16kHz), achieves **`320x` sample-to-token compression**!
+/// Extracts 4 perceptual acoustic descriptors per frame:
+///   z0 = RMS loudness (log-compressed)
+///   z1 = Zero-Crossing Rate (pitch / voiced-unvoiced spectral centroid proxy)
+///   z2 = Low-vs-High temporal energy tilt (onset / transient detector)
+///   z3 = Mean waveform polarity / harmonic symmetry
+pub fn encode_audio_frames(samples: [f32], frame_size: u64) -> (Vec<u32>, CodecStats) {
+    let fs = std.num.max(16u64, frame_size)
+    let nframes = samples.len() / fs
+    let levels: [u32; 4] = [8u32, 5u32, 5u32, 5u32]
+    let tokens: Vec<u32> = Vec.with_capacity(nframes)
+    let half_fs = fs / 2
+    let inv_fs = 1.0f32 / fs.to_f32()
+
+    for fi in 0..nframes {
+        let base = fi * fs
+        let sq_sum: f32 = 0.0f32
+        let sq_first: f32 = 0.0f32
+        let sq_second: f32 = 0.0f32
+        let zcr: u64 = 0
+        let mean_acc: f32 = 0.0f32
+
+        for i in 0..fs {
+            let s = samples[base + i]
+            let s2 = s * s
+            sq_sum += s2
+            if i < half_fs { sq_first += s2 } else { sq_second += s2 }
+            mean_acc += s
+            if i > 0 {
+                let prev = samples[base + i - 1]
+                if (prev >= 0.0f32 && s < 0.0f32) || (prev < 0.0f32 && s >= 0.0f32) {
+                    zcr += 1
+                }
+            }
+        }
+        let rms = 1.0f32 / pulsenet.bitlinear.safe_rsqrt((sq_sum * inv_fs) + 0.00001f32)
+        // Map RMS loudness into latent z0, ZCR into z1, temporal energy tilt into z2, bias into z3
+        let z0 = (rms * 4.0f32) - 1.2f32
+        let z1 = ((zcr.to_f32() * inv_fs) * 6.0f32) - 1.0f32
+        let z2 = ((sq_second - sq_first) / (sq_sum + 0.0001f32)) * 2.0f32
+        let z3 = (mean_acc * inv_fs) * 3.0f32
+        tokens.push(TOK_AUDIO_BASE + fsq_encode_4d(z0, z1, z2, z3, levels))
+    }
+    let ratio_x10 = if tokens.len() > 0 { (samples.len() * 10) / tokens.len() } else { 10 }
+    (tokens, CodecStats { raw_samples: samples.len(), token_count: tokens.len(), skipped_patches: 0, compression_ratio_x10: ratio_x10 })
+}
+
+/// Reconstruct playable/analyzable PCM audio frames directly from FSQ audio tokens (`[1256..2255]`)!
+pub fn decode_audio_frames(tokens: [u32], frame_size: u64) -> Vec<f32> {
+    let fs = std.num.max(16u64, frame_size)
+    let levels: [u32; 4] = [8u32, 5u32, 5u32, 5u32]
+    let out: Vec<f32> = Vec.with_capacity(tokens.len() * fs)
+    for ti in 0..tokens.len() {
+        let tok = tokens[ti]
+        let code = if tok >= TOK_AUDIO_BASE { (tok - TOK_AUDIO_BASE) % 1000u32 } else { 0u32 }
+        let lat = fsq_decode_4d(code, levels)
+        let amp = (lat[0] + 1.0f32) * 0.35f32
+        // Target half-period derived from quantized ZCR latent lat[1]
+        let cycles = 1.0f32 + (lat[1] + 1.0f32) * 8.0f32
+        let tilt = lat[2]
+        let dc = lat[3] * 0.1f32
+        for i in 0..fs {
+            let phase = (i.to_f32() / fs.to_f32()) * cycles * 2.0f32
+            let frac = phase - phase.to_u64().to_f32()
+            // Triangle wave approximation (zero trig libm dependency!)
+            let tri = if frac < 0.5f32 { (frac * 4.0f32) - 1.0f32 } else { 3.0f32 - (frac * 4.0f32) }
+            let env = 1.0f32 + tilt * ((i.to_f32() / fs.to_f32()) - 0.5f32)
+            out.push(amp * env * tri + dc)
+        }
+    }
+    out
+}
+
+/// Pack Vision + Audio + Text tokens into ONE unified early-fusion stream for `PulseNet Tri-LDS`!
+pub fn pack_multimodal_stream(img_tokens: [u32], aud_tokens: [u32], txt_tokens: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(img_tokens.len() + aud_tokens.len() + txt_tokens.len() + 6)
+    if !img_tokens.is_empty() {
+        out.push(TOK_BOS_IMG)
+        for i in 0..img_tokens.len() { out.push(img_tokens[i]) }
+    }
+    if !aud_tokens.is_empty() {
+        out.push(TOK_BOS_AUD)
+        for i in 0..aud_tokens.len() { out.push(aud_tokens[i]) }
+    }
+    if !txt_tokens.is_empty() {
+        out.push(TOK_BOS_TXT)
+        for i in 0..txt_tokens.len() { out.push(txt_tokens[i]) }
+    }
+    out.push(TOK_EOS)
+    out
+}

@@ -72,7 +72,7 @@ test "server: Neural Lab HTTP endpoints (/health, /stats, /v1/train, /v1/generat
 }
 
 test "ffi: zero-Unsafe C-ABI exports match BitLinear ternary ops and BLAKE3 signing" {
-    assert pulsenet.ffi.pulsenet_version_abi() == 200
+    assert pulsenet.ffi.pulsenet_version_abi() == 400
     assert pulsenet.ffi.pulsenet_state_bytes(2, 32, 4) == 2048
     let trits: Vec<i8> = [1i8, -1i8, 0i8, 1i8]
     let packed: Vec<u8> = [0u8, 0u8]
@@ -190,5 +190,60 @@ test "verify: property proof that safe_rsqrt is strictly positive and accurate t
         let err = prod - 1.0f32
         let aerr = if err < 0.0f32 { -err } else { err }
         aerr < 0.001f32
+    }
+}
+
+test "codec: Vision FSQ, Video Delta skip, Audio 50Hz 320x FSQ, and unified early-fusion stream" {
+    let img0: Vec<u8> = Vec.with_capacity(64)
+    let img1: Vec<u8> = Vec.with_capacity(64)
+    for i in 0u64..64u64 {
+        img0.push((i * 3).to_u8())
+        img1.push(if i < 16 { 250u8 } else { (i * 3).to_u8() })
+    }
+    let v0 = pulsenet.codec.encode_image_patches(img0, 8, 8, 4)
+    let v1 = pulsenet.codec.encode_image_patches(img1, 8, 8, 4)
+    assert v0.len() == 4 && v1.len() == 4
+    let recon = pulsenet.codec.decode_image_patches(v0, 8, 8, 4)
+    assert recon.len() == 64
+    let (delta, vst) = pulsenet.codec.encode_video_frame_delta(v0, v1)
+    assert vst.skipped_patches >= 2 && delta.len() < v1.len() * 2 + 2
+
+    let pcm: Vec<f32> = Vec.with_capacity(640)
+    for i in 0u64..640u64 { pcm.push(if (i % 16) < 8 { 0.5f32 } else { -0.5f32 }) }
+    let (aud, ast) = pulsenet.codec.encode_audio_frames(pcm, 320)
+    assert aud.len() == 2 && ast.compression_ratio_x10 == 3200
+    assert pulsenet.codec.decode_audio_frames(aud, 320).len() == 640
+
+    let mm = pulsenet.codec.pack_multimodal_stream(v0, aud, pulsenet.model.bytes_to_ids("ok"))
+    assert mm[0] == pulsenet.codec.TOK_BOS_IMG && mm[mm.len() - 1] == pulsenet.codec.TOK_EOS
+}
+
+test "verify: property proof of FSQ mixed-radix index pack/unpack 100% lossless bijection (100 trials)" {
+    let levels: [u32; 4] = [8u32, 5u32, 5u32, 5u32]
+    verify.property(seed: 6006, trials: 100) { mut t =>
+        let q: [u32; 4] = [
+            t.uint_span(0, 7).to_u32(),
+            t.uint_span(0, 4).to_u32(),
+            t.uint_span(0, 4).to_u32(),
+            t.uint_span(0, 4).to_u32(),
+        ]
+        let code = pulsenet.codec.fsq_pack_indices(q, levels)
+        if code >= 1000 { return false }
+        let back = pulsenet.codec.fsq_unpack_indices(code, levels)
+        back[0] == q[0] && back[1] == q[1] && back[2] == q[2] && back[3] == q[3]
+    }
+}
+
+test "verify: property proof that Vision & Audio FSQ tokens stay strictly inside disjoint vocab bands (100 trials)" {
+    let levels: [u32; 4] = [8u32, 5u32, 5u32, 5u32]
+    verify.property(seed: 6007, trials: 100) { mut t =>
+        let z0 = (t.uint_span(0, 400).to_i64() - 200).to_f32() * 0.05f32
+        let z1 = (t.uint_span(0, 400).to_i64() - 200).to_f32() * 0.05f32
+        let z2 = (t.uint_span(0, 400).to_i64() - 200).to_f32() * 0.05f32
+        let z3 = (t.uint_span(0, 400).to_i64() - 200).to_f32() * 0.05f32
+        let c = pulsenet.codec.fsq_encode_4d(z0, z1, z2, z3, levels)
+        let vis_tok = pulsenet.codec.TOK_VISION_BASE + c
+        let aud_tok = pulsenet.codec.TOK_AUDIO_BASE + c
+        vis_tok >= 256 && vis_tok < 1256 && aud_tok >= 1256 && aud_tok < 2256
     }
 }

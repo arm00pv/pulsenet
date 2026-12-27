@@ -1,10 +1,10 @@
 namespace pulsenet.ffi
 
-// Zero-`std.Unsafe` C-ABI Exports for PulseNet v0.2.0 (`pulsenet.dll` / `libpulsenet.so` / `libpulsenet.dylib`).
+// Zero-`std.Unsafe` C-ABI Exports for PulseNet v0.4.0 (`pulsenet.dll` / `libpulsenet.so` / `libpulsenet.dylib`).
 
 @export("pulsenet_version_abi")
 pub fn pulsenet_version_abi() -> u32 {
-    200
+    400
 }
 
 @export("pulsenet_state_bytes")
@@ -44,11 +44,39 @@ pub fn pulsenet_bitlinear_dot(packed_row: [u8], x: [f32], scale: f32) -> f32 {
     acc * scale
 }
 
-/// Compute a 32-byte BLAKE3-256 digest over `payload` so Python GPU trainers can sign `.pnet` v2 files directly!
+/// Compute a 32-byte BLAKE3-256 digest over `payload` so Python GPU trainers can sign `.pnet` files directly!
 @export("pulsenet_blake3_256")
 pub fn pulsenet_blake3_256(payload: [u8], mut out_digest: [u8]) -> u64 {
     let digest = std.hash.blake3(payload)
     let n = std.num.min(32u64, out_digest.len())
     for i in 0..n { out_digest[i] = digest[i] }
+    n
+}
+
+/// Encode an `H x W` grayscale image (`pixels`) into discrete FSQ Vision tokens `[256..1255]`.
+@export("pulsenet_encode_image_fsq")
+pub fn pulsenet_encode_image_fsq(
+    pixels: [u8],
+    width: u64,
+    height: u64,
+    patch_size: u64,
+    mut out_tokens: [u32],
+) -> u64 {
+    let toks = pulsenet.codec.encode_image_patches(pixels, width, height, patch_size)
+    let n = std.num.min(toks.len(), out_tokens.len())
+    for i in 0..n { out_tokens[i] = toks[i] }
+    n
+}
+
+/// Encode raw PCM audio samples (`[-1, 1]`) into 50 Hz FSQ Audio tokens `[1256..2255]` (`320x` compression @ 16kHz).
+@export("pulsenet_encode_audio_fsq")
+pub fn pulsenet_encode_audio_fsq(
+    samples: [f32],
+    frame_size: u64,
+    mut out_tokens: [u32],
+) -> u64 {
+    let (toks, _) = pulsenet.codec.encode_audio_frames(samples, frame_size)
+    let n = std.num.min(toks.len(), out_tokens.len())
+    for i in 0..n { out_tokens[i] = toks[i] }
     n
 }

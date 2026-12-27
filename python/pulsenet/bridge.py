@@ -92,6 +92,26 @@ class PulseBridge:
         ]
         self._lib.pulsenet_blake3_256.restype = ctypes.c_uint64
 
+        self._lib.pulsenet_encode_image_fsq.argtypes = [
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_size_t,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_size_t,
+        ]
+        self._lib.pulsenet_encode_image_fsq.restype = ctypes.c_uint64
+
+        self._lib.pulsenet_encode_audio_fsq.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_size_t,
+        ]
+        self._lib.pulsenet_encode_audio_fsq.restype = ctypes.c_uint64
+
     def version_abi(self) -> int:
         return int(self._lib.pulsenet_version_abi())
 
@@ -121,6 +141,24 @@ class PulseBridge:
         out_arr = (ctypes.c_uint8 * 32)()
         self._lib.pulsenet_blake3_256(payload, len(payload), out_arr, 32)
         return bytes(out_arr[:32])
+
+    def encode_image_fsq(self, pixels: List[int] | bytes, width: int, height: int, patch_size: int = 8) -> List[int]:
+        p = max(2, int(patch_size))
+        n = len(pixels)
+        in_arr = (ctypes.c_uint8 * max(n, 1))(*pixels)
+        cap = max(1, (int(width) // p) * (int(height) // p))
+        out_arr = (ctypes.c_uint32 * cap)()
+        written = int(self._lib.pulsenet_encode_image_fsq(in_arr, n, int(width), int(height), p, out_arr, cap))
+        return [int(out_arr[i]) for i in range(written)]
+
+    def encode_audio_fsq(self, samples: List[float], frame_size: int = 320) -> List[int]:
+        fs = max(16, int(frame_size))
+        n = len(samples)
+        in_arr = (ctypes.c_float * max(n, 1))(*samples)
+        cap = max(1, n // fs)
+        out_arr = (ctypes.c_uint32 * cap)()
+        written = int(self._lib.pulsenet_encode_audio_fsq(in_arr, n, fs, out_arr, cap))
+        return [int(out_arr[i]) for i in range(written)]
 
 
 _DEFAULT_BRIDGE: Optional[PulseBridge] = None
@@ -155,3 +193,11 @@ def bitlinear_dot(packed_row: bytes, x: List[float], scale: float = 1.0) -> floa
 
 def blake3_256(payload: bytes) -> bytes:
     return _bridge().blake3_256(payload)
+
+
+def encode_image_fsq(pixels: List[int] | bytes, width: int, height: int, patch_size: int = 8) -> List[int]:
+    return _bridge().encode_image_fsq(pixels, width, height, patch_size)
+
+
+def encode_audio_fsq(samples: List[float], frame_size: int = 320) -> List[int]:
+    return _bridge().encode_audio_fsq(samples, frame_size)

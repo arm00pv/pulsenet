@@ -24,7 +24,8 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_line("Usage: pulsenet <command> [options]")?
     print_line("")?
     print_line("Commands:")?
-    print_line("  bench    [--json]                                       Train with STE QAT + AdamW, verify 1.58-bit parity & .pnet v2")?
+    print_line("  bench       [--json]                                       Train with STE QAT + AdamW, verify 1.58-bit parity & .pnet v3")?
+    print_line("  codec-bench [--json]                                       Benchmark native Blood Vision, Video-Delta & Audio FSQ Codecs")?
     print_line("  train    <file> [--epochs 40] [--heads 4] [--out F.pnet] Train on corpus & save BLAKE3 1.58-bit .pnet v2 checkpoint")?
     print_line("  generate --model F.pnet --prompt TEXT [--max-tokens 48] Run addition-only 1.58-bit ternary inference")?
     print_line("  serve    [--port 8795] [--d-model 32] [--layers 2] [--heads 4]")?
@@ -77,13 +78,59 @@ priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError
         return
     }
 
-    print_line("PulseNet v0.3.0 (Blood Native) -- Multi-Head 1.58-bit Liquid-Delta + SwiGLU Non-Transformer")?
+    print_line("PulseNet v0.4.0 (Blood Native) -- Multi-Head 1.58-bit Liquid-Delta + SwiGLU + FSQ Multimodal")?
     print_line("===============================================================================================")?
     print_line("  Architecture    : Tri-LDS v3 (d=${cfg.d_model}, d_ff=${cfg.d_ff}, L=${cfg.n_layers}, H=${cfg.n_heads}, params=${params}, O(1) state=${st_bytes}B, 0 KV cache)")?
     print_line("  STE QAT + AdamW : ${rep.steps} epochs | STE ppl ${rep.initial_ppl} -> ${rep.final_ppl} | Deployed 1.58-bit ppl=${rep.ternary_ppl}")?
     print_line("  1.58-bit .pnet2 : FP32 ${fp32_bytes} B -> .pnet v2 ${blob.len()} B (BLAKE3 verified=${restored_ok})")?
     print_line("  FP32 STE Sample : 'PulseNet v2: ${fp32_gen}'")?
     print_line("  1.58-bit Sample : 'PulseNet v2: ${tern_gen}'")?
+}
+
+priv fn run_codec_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // 1. Vision 64x64 image -> 8x8 patches = 64 FSQ visual tokens (64x compression!)
+    let w: u64 = 64
+    let h: u64 = 64
+    let frame0: Vec<u8> = Vec.with_capacity(w * h)
+    let frame1: Vec<u8> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        for x in 0..w {
+            let v0 = (((x * 3 + y * 2) % 256)).to_u8()
+            frame0.push(v0)
+            // Frame 1 changes only a small 16x16 moving object in the top-left corner!
+            let v1 = if x < 16 && y < 16 { (255u64 - v0.to_u64()).to_u8() } else { v0 }
+            frame1.push(v1)
+        }
+    }
+    let img_tok0 = pulsenet.codec.encode_image_patches(frame0, w, h, 8)
+    let img_tok1 = pulsenet.codec.encode_image_patches(frame1, w, h, 8)
+    let recon_img = pulsenet.codec.decode_image_patches(img_tok0, w, h, 8)
+    let (vid_delta, vid_st) = pulsenet.codec.encode_video_frame_delta(img_tok0, img_tok1)
+
+    // 2. Audio: 1 second of 16 kHz PCM audio (16,000 samples) -> 50 FSQ tokens (320x compression!)
+    let pcm: Vec<f32> = Vec.with_capacity(16000)
+    for i in 0u64..16000u64 {
+        let p = (i % 32).to_f32() / 32.0f32
+        let s = if p < 0.5f32 { (p * 4.0f32) - 1.0f32 } else { 3.0f32 - (p * 4.0f32) }
+        pcm.push(s * 0.6f32)
+    }
+    let (aud_tok, aud_st) = pulsenet.codec.encode_audio_frames(pcm, 320)
+    let recon_aud = pulsenet.codec.decode_audio_frames(aud_tok, 320)
+
+    // 3. Unified early-fusion multimodal stream
+    let txt_tok = pulsenet.model.bytes_to_ids("scene: moving object + 500Hz tone")
+    let mm_stream = pulsenet.codec.pack_multimodal_stream(img_tok0, aud_tok, txt_tok)
+
+    if as_json {
+        print_line("{\"engine\":\"pulsenet-codec\",\"version\":\"0.4.0\",\"vocab_size\":${pulsenet.codec.MULTIMODAL_VOCAB_SIZE},\"vision_pixels\":${frame0.len()},\"vision_tokens\":${img_tok0.len()},\"vision_recon_bytes\":${recon_img.len()},\"video_delta_tokens\":${vid_delta.len()},\"video_skipped_patches\":${vid_st.skipped_patches},\"audio_samples\":${aud_st.raw_samples},\"audio_tokens\":${aud_st.token_count},\"audio_recon_samples\":${recon_aud.len()},\"multimodal_stream_tokens\":${mm_stream.len()}}")?
+        return
+    }
+    print_line("PulseNet v0.4.0 Native Blood Multimodal FSQ Codec Benchmark")?
+    print_line("===========================================================")?
+    print_line("  Vision FSQ Codec : ${frame0.len()} px (64x64) -> ${img_tok0.len()} tokens (64x compression, recon=${recon_img.len()} px)")?
+    print_line("  Video Delta Codec: ${img_tok1.len()} patches -> ${vid_delta.len()} delta tokens (${vid_st.skipped_patches} static patches skipped!)")?
+    print_line("  Audio 50Hz FSQ   : ${aud_st.raw_samples} PCM samples (1s @ 16kHz) -> ${aud_st.token_count} tokens (320x compression, recon=${recon_aud.len()} samples)")?
+    print_line("  Unified Stream   : Vision + Audio + Text fused into ${mm_stream.len()} tokens (vocab=${pulsenet.codec.MULTIMODAL_VOCAB_SIZE})")?
 }
 
 pub fn main() -> u8 {
@@ -98,7 +145,9 @@ pub fn main() -> u8 {
                 print_usage()?
             } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
                 let abi = pulsenet.ffi.pulsenet_version_abi()
-                print_line("pulsenet 0.3.0 (abi=${abi}, Blood native Tri-LDS v3 1.58-bit Liquid-Delta + SwiGLU)")?
+                print_line("pulsenet 0.4.0 (abi=${abi}, Blood native Tri-LDS v4 Multimodal 1.58-bit SSM + FSQ Codecs)")?
+            } else if cmd == "codec-bench" {
+                run_codec_bench(as_json)?
             } else if cmd == "train" {
                 if args.len() < 2 {
                     print_line("Usage: pulsenet train <file> [--epochs 40] [--heads 4] [--out model.pnet]")?
