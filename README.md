@@ -4,11 +4,12 @@
 
 PulseNet (**Tri-LDS v3/v5**) is Pillar #5 of the native Blood AI stack alongside **[ZapD](https://github.com/arm00pv/zapd)**, **[VaultIR](https://github.com/arm00pv/vaultir)**, **[CageMCP](https://github.com/arm00pv/cagemcp)**, and **[BloodTok](https://github.com/arm00pv/bloodtok)**.
 
-## What's New in `v1.0.0` (Native 1.58-bit Semantic Embeddings + 8-Band Goertzel Spectral Speech FSQ)
-- **Native Blood 1.58-bit Semantic Embeddings (`POST /v1/embeddings` & `pulsenet embed`):** Mean-pooled RMSNorm `Tri-LDS` hidden representations with unit-norm L2 normalization (`O(1)` RAM, `0` KV cache!) — formally verified for finite unit-norm invariance across 100 `pkg/verify` trials (**1,400 total trials**!).
-- **`Pulse-Embed-4M` Contrastive Trainer (`python/train_pulse_embed_rx9060xt.py`):** Symmetric InfoNCE contrastive trainer on real codebase retrieval pairs using `BloodTok` `.btok` subword tokens, exporting BLAKE3-verified `pulse_embed_4M.pnet` ready for pure-Blood VaultIR RAG, Graph-RAG, and Long-Term Memory.
-- **Zero-Libm 8-Band Goertzel Formant Filterbank Audio FSQ (`encode_audio_spectral_frames`, `pulsenet_encode_audio_spectral_fsq`):** Dual-codebook `2 tokens / 20 ms` (`1.0 kbps`, `160×` @ 16 kHz) speech formant tokenizer across `220–5000 Hz` for real human voice recognition.
-- **OpenAI-Compatible Serving (`pulsenet serve --model ... --tokenizer ...`):** Serves `/v1/models`, `/v1/chat/completions` (with anti-loop repetition penalty), `/v1/embeddings`, `/v1/draft` (ZapD Mode 2.5), and `/ui` from a single dependency-free native binary.
+## What's New in `v1.0.0` (768-D MRL Teacher-Distilled Embeddings + `73.5%` Real Speech + AVX2/NEON Edge)
+- **Native Blood 1.58-bit Semantic Embeddings (`POST /v1/embeddings`, `POST /api/embed`, `pulsenet embed`):** Mean-pooled RMSNorm `Tri-LDS` hidden representations with **OpenAI Matryoshka (`dimensions`: `128 / 256 / 384 / 512 / 768`)** dynamic truncation (`O(1)` RAM, `0` KV cache!) — formally verified for finite unit-norm invariance across 100 `pkg/verify` trials (**1,400 total trials**!).
+- **`Pulse-Embed-14M-768D` MRL Distilled from `nomic-embed-text` (`python/train_pulse_embed_distill_768d.py`):** `10.33 MiB` (`26.5×` smaller than `274 MiB` teacher, `0.796` student-teacher cosine alignment) beats the `137M` Transformer teacher on held-out BloodStack retrieval (`70.6%` vs `60.6%` R@1, `90.0%` vs `80.0%` R@5, `0.785` vs `0.691` MRR; `69.4%` even sliced to `128-D` MRL!).
+- **Official Public BEIR `SciFact` + `NFCorpus` Flagship Trainer (`python/train_pulse_embed_beir_flagship.py`):** Trains & benchmarks `Pulse-Embed` on real scientific + biomedical retrieval corpora with official `NDCG@10` scoring.
+- **Real Human Speech Breakthrough (`73.5%` on 720 Unseen Speakers, `python/train_real_speech_mel_fsq_v2.py`):** Learned 2-Codebook Log-Mel Conv1D FSQ (`997/1000` active tokens, `1.0 kbps`) + 1.58-bit `Pulse-Audio-Real v2` (`3.34 MiB`, `364 tok/s` on Pi 4 NEON, **`1,117 tok/s`** on Windows AVX2 1T).
+- **AVX2 FMA + ARM64 NEON SIMD Edge Runner (`c_integration/pulsenet_edge_runner.c`):** **`10.62 ms/embed`** (`4M`) and **`21.24 ms/embed`** (`14M-768D`) on x86-64 AVX2 4T, **`58.36 ms/embed`** (`4M`) and **`180.74 ms/embed`** (`14M-768D`) on Raspberry Pi 4 NEON 4T.
 
 ## What's New in `v0.8.0` (PulseNet Specialist Trilogy + `18.6×` ARM NEON Pi 4 Speedup + Static NPU/GPU ONNX)
 - **PulseNet Edge Specialist Trilogy (All `0` KV Cache, Bit-Exact Across AMD RX 9060 XT, Windows & Raspberry Pi 4):**
