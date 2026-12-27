@@ -1,8 +1,14 @@
-# PulseNet (`v0.8.0`) — 1.58-bit Non-Transformer Specialist Family (Code, Vision, Audio), ARM NEON Edge & Static NPU/GPU ONNX
+# PulseNet (`v1.0.0`) — 1.58-bit Non-Transformer Specialist Family (Code, Embed, Vision, Audio, Omni), ARM NEON Edge & OpenAI Server
 
-**100% Native [Blood](https://blood-lang.org/) (`v0.0.24`)** • **`69–385+ tok/s` on Raspberry Pi 4 NEON** • **BloodTok `.btok` BPE + Learned `.pcodec v1` + Persistent `.pstate v1`** • **Static-Shape NPU/GPU ONNX Exporter** • **Zero `std.Unsafe`** • **Formally Verified (`pkg/verify`, 1,300 trials)**
+**100% Native [Blood](https://blood-lang.org/) (`v0.0.24`)** • **OpenAI `/v1/chat/completions` + `/v1/embeddings`** • **`69–385+ tok/s` on Raspberry Pi 4 NEON** • **8-Band Goertzel Spectral Audio FSQ** • **Zero `std.Unsafe`** • **Formally Verified (`pkg/verify`, 1,400 trials)**
 
-PulseNet (**Tri-LDS v3/v4**) is Pillar #5 of the native Blood AI stack alongside **[ZapD](https://github.com/arm00pv/zapd)**, **[VaultIR](https://github.com/arm00pv/vaultir)**, **[CageMCP](https://github.com/arm00pv/cagemcp)**, and **[BloodTok](https://github.com/arm00pv/bloodtok)**.
+PulseNet (**Tri-LDS v3/v5**) is Pillar #5 of the native Blood AI stack alongside **[ZapD](https://github.com/arm00pv/zapd)**, **[VaultIR](https://github.com/arm00pv/vaultir)**, **[CageMCP](https://github.com/arm00pv/cagemcp)**, and **[BloodTok](https://github.com/arm00pv/bloodtok)**.
+
+## What's New in `v1.0.0` (Native 1.58-bit Semantic Embeddings + 8-Band Goertzel Spectral Speech FSQ)
+- **Native Blood 1.58-bit Semantic Embeddings (`POST /v1/embeddings` & `pulsenet embed`):** Mean-pooled RMSNorm `Tri-LDS` hidden representations with unit-norm L2 normalization (`O(1)` RAM, `0` KV cache!) — formally verified for finite unit-norm invariance across 100 `pkg/verify` trials (**1,400 total trials**!).
+- **`Pulse-Embed-4M` Contrastive Trainer (`python/train_pulse_embed_rx9060xt.py`):** Symmetric InfoNCE contrastive trainer on real codebase retrieval pairs using `BloodTok` `.btok` subword tokens, exporting BLAKE3-verified `pulse_embed_4M.pnet` ready for pure-Blood VaultIR RAG, Graph-RAG, and Long-Term Memory.
+- **Zero-Libm 8-Band Goertzel Formant Filterbank Audio FSQ (`encode_audio_spectral_frames`, `pulsenet_encode_audio_spectral_fsq`):** Dual-codebook `2 tokens / 20 ms` (`1.0 kbps`, `160×` @ 16 kHz) speech formant tokenizer across `220–5000 Hz` for real human voice recognition.
+- **OpenAI-Compatible Serving (`pulsenet serve --model ... --tokenizer ...`):** Serves `/v1/models`, `/v1/chat/completions` (with anti-loop repetition penalty), `/v1/embeddings`, `/v1/draft` (ZapD Mode 2.5), and `/ui` from a single dependency-free native binary.
 
 ## What's New in `v0.8.0` (PulseNet Specialist Trilogy + `18.6×` ARM NEON Pi 4 Speedup + Static NPU/GPU ONNX)
 - **PulseNet Edge Specialist Trilogy (All `0` KV Cache, Bit-Exact Across AMD RX 9060 XT, Windows & Raspberry Pi 4):**

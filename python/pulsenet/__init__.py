@@ -5,6 +5,7 @@ from .bridge import (
     bitlinear_dot,
     blake3_256,
     encode_audio_fsq,
+    encode_audio_spectral_fsq,
     encode_image_fsq,
     encode_rgb_fsq,
     pack_trits,
@@ -20,6 +21,7 @@ __all__ = [
     "bitlinear_dot",
     "blake3_256",
     "encode_audio_fsq",
+    "encode_audio_spectral_fsq",
     "encode_image_fsq",
     "encode_rgb_fsq",
     "pack_trits",
@@ -27,4 +29,4 @@ __all__ = [
     "unpack_trits",
     "version_abi",
 ]
-__version__ = "0.9.0"
+__version__ = "1.0.0"

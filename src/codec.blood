@@ -340,6 +340,59 @@ pub fn encode_audio_frames(samples: [f32], frame_size: u64) -> (Vec<u32>, CodecS
     (tokens, CodecStats { raw_samples: samples.len(), token_count: tokens.len(), skipped_patches: 0, compression_ratio_x10: ratio_x10 })
 }
 
+/// Compute single-frequency spectral magnitude via a zero-libm 2-tap Goertzel IIR resonator.
+priv fn goertzel_energy(samples: [f32], base: u64, fs: u64, coeff: f32) -> f32 {
+    let s1: f32 = 0.0f32
+    let s2: f32 = 0.0f32
+    for i in 0..fs {
+        let s0 = samples[base + i] + coeff * s1 - s2
+        s2 = s1
+        s1 = s0
+    }
+    let power = s1 * s1 + s2 * s2 - coeff * s1 * s2
+    let p_safe = if power < 0.0f32 { 0.0f32 } else { power }
+    let norm = p_safe / (fs.to_f32() * fs.to_f32() + 1.0f32)
+    1.0f32 / pulsenet.bitlinear.safe_rsqrt(norm + 0.000001f32)
+}
+
+/// **Zero-Libm 8-Band Goertzel Formant Filterbank Audio FSQ Codec (16 kHz Speech Optimized!)**:
+/// Extracts 8 log-spaced speech formant bands (`220, 420, 720, 1150, 1750, 2500, 3500, 5000 Hz`)
+/// per 20ms frame (`320` samples) and emits **2 FSQ tokens per frame** (`1.0 kbps`, `160x` compression):
+///   Token A: Low/Mid vocal formants F1-F2 (`220, 420, 720, 1150 Hz`)
+///   Token B: High formants & fricatives F3-F5 (`1750, 2500, 3500, 5000 Hz`)
+pub fn encode_audio_spectral_frames(samples: [f32], frame_size: u64) -> (Vec<u32>, CodecStats) {
+    let fs = std.num.max(16u64, frame_size)
+    let nframes = samples.len() / fs
+    let levels: [u32; 4] = [8u32, 5u32, 5u32, 5u32]
+    // Precomputed `2 * cos(2 * pi * f / 16000)` for 8 human speech formant centers (zero runtime trig!)
+    let coeffs: [f32; 8] = [
+        1.992544f32, //  220 Hz
+        1.972874f32, //  420 Hz
+        1.920454f32, //  720 Hz
+        1.799550f32, // 1150 Hz
+        1.545085f32, // 1750 Hz
+        1.111140f32, // 2500 Hz
+        0.390181f32, // 3500 Hz
+       -0.765367f32, // 5000 Hz
+    ]
+    let tokens: Vec<u32> = Vec.with_capacity(nframes * 2)
+    for fi in 0..nframes {
+        let base = fi * fs
+        let b0 = pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[0]) * 60.0f32 + 1.0f32) * 0.7f32 - 1.0f32
+        let b1 = pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[1]) * 60.0f32 + 1.0f32) * 0.7f32 - 1.0f32
+        let b2 = pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[2]) * 60.0f32 + 1.0f32) * 0.7f32 - 1.0f32
+        let b3 = pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[3]) * 60.0f32 + 1.0f32) * 0.7f32 - 1.0f32
+        let b4 = pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[4]) * 60.0f32 + 1.0f32) * 0.7f32 - 1.0f32
+        let b5 = pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[5]) * 60.0f32 + 1.0f32) * 0.7f32 - 1.0f32
+        let b6 = pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[6]) * 60.0f32 + 1.0f32) * 0.7f32 - 1.0f32
+        let b7 = pulsenet.bitlinear.safe_ln(goertzel_energy(samples, base, fs, coeffs[7]) * 60.0f32 + 1.0f32) * 0.7f32 - 1.0f32
+        tokens.push(TOK_AUDIO_BASE + fsq_encode_4d(b0, b1, b2, b3, levels))
+        tokens.push(TOK_AUDIO_BASE + fsq_encode_4d(b4, b5, b6, b7, levels))
+    }
+    let ratio_x10 = if tokens.len() > 0 { (samples.len() * 10) / tokens.len() } else { 10 }
+    (tokens, CodecStats { raw_samples: samples.len(), token_count: tokens.len(), skipped_patches: 0, compression_ratio_x10: ratio_x10 })
+}
+
 /// Reconstruct playable/analyzable PCM audio frames directly from FSQ audio tokens (`[1256..2255]`)!
 pub fn decode_audio_frames(tokens: [u32], frame_size: u64) -> Vec<f32> {
     let fs = std.num.max(16u64, frame_size)

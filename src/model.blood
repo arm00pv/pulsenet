@@ -377,6 +377,95 @@ pub fn forward_step_ternary(
     logits
 }
 
+/// Forward one token through the 1.58-bit ternary model and return the final RMSNorm hidden vector `h_norm` (`d_model`).
+pub fn forward_step_ternary_hidden(
+    qm: TernaryPulseModel,
+    mut state: PulseState,
+    token_id: u32,
+) -> Vec<f32> {
+    let d = qm.cfg.d_model
+    let tid = (token_id.to_u64()) % qm.cfg.vocab_size
+    let h: Vec<f32> = Vec.with_capacity(d)
+    for j in 0..d { h.push(qm.embed[tid * d + j]) }
+
+    for li in 0..qm.layers.len() {
+        let lay = qm.layers[li]
+        let xn = pulsenet.bitlinear.rmsnorm(h)
+        let k = pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec(lay.w_k, xn))
+        let v = pulsenet.bitlinear.bitlinear_matvec(lay.w_v, xn)
+        let q = pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec(lay.w_q, xn))
+        let a_raw = pulsenet.bitlinear.bitlinear_matvec(lay.w_alpha, xn)
+        let b_raw = pulsenet.bitlinear.bitlinear_matvec(lay.w_beta, xn)
+        let read_y = multihead_liquid_delta_update(mut state, li, k, v, q, a_raw, b_raw)
+        let proj = pulsenet.bitlinear.bitlinear_matvec(lay.w_out, read_y)
+        let next_h: Vec<f32> = Vec.with_capacity(d)
+        for j in 0..d { next_h.push(h[j] + proj[j]) }
+        if lay.d_ff > 0 {
+            let fn_in = pulsenet.bitlinear.rmsnorm(next_h)
+            let g_vec = pulsenet.bitlinear.bitlinear_matvec(lay.w_gate, fn_in)
+            let u_vec = pulsenet.bitlinear.bitlinear_matvec(lay.w_up, fn_in)
+            let swi: Vec<f32> = Vec.with_capacity(lay.d_ff)
+            for j in 0..lay.d_ff { swi.push(pulsenet.bitlinear.silu(g_vec[j]) * u_vec[j]) }
+            let down = pulsenet.bitlinear.bitlinear_matvec(lay.w_down, swi)
+            let after_ff: Vec<f32> = Vec.with_capacity(d)
+            for j in 0..d { after_ff.push(next_h[j] + down[j]) }
+            h = after_ff
+        } else {
+            h = next_h
+        }
+    }
+    state.steps += 1
+    pulsenet.bitlinear.rmsnorm(h)
+}
+
+/// Compute a unit-normalized `d_model`-dimensional semantic embedding for `tokens` using mean-pooled 1.58-bit Tri-LDS hidden states (O(1) RAM, zero KV cache!).
+pub fn embed_tokens_ternary(qm: TernaryPulseModel, tokens: [u32]) -> Vec<f32> {
+    let d = qm.cfg.d_model
+    let acc = make_zeros(d)
+    if tokens.is_empty() {
+        return acc
+    }
+    let st = PulseState.new(qm.cfg)
+    for t in 0..tokens.len() {
+        let h_norm = forward_step_ternary_hidden(qm, mut st, tokens[t])
+        for j in 0..d {
+            acc[j] = acc[j] + h_norm[j]
+        }
+    }
+    let inv_n = 1.0f32 / tokens.len().to_f32()
+    let sq: f32 = 0.0f32
+    for j in 0..d {
+        let val = acc[j] * inv_n
+        acc[j] = val
+        sq += val * val
+    }
+    if sq <= 1e-12f32 {
+        return acc
+    }
+    let inv_norm = pulsenet.bitlinear.safe_rsqrt(sq)
+    for j in 0..d {
+        acc[j] = acc[j] * inv_norm
+    }
+    acc
+}
+
+/// Compute cosine similarity in `[-1.0, 1.0]` between two embedding vectors `a` and `b`.
+pub fn cosine_similarity(a: [f32], b: [f32]) -> f32 {
+    let n = std.num.min(a.len(), b.len())
+    if n == 0 { return 0.0f32 }
+    let dot: f32 = 0.0f32
+    let na: f32 = 0.0f32
+    let nb: f32 = 0.0f32
+    for i in 0..n {
+        dot += a[i] * b[i]
+        na += a[i] * a[i]
+        nb += b[i] * b[i]
+    }
+    if na <= 1e-12f32 || nb <= 1e-12f32 { return 0.0f32 }
+    let sim = dot * pulsenet.bitlinear.safe_rsqrt(na) * pulsenet.bitlinear.safe_rsqrt(nb)
+    if sim > 1.0f32 { 1.0f32 } else if sim < -1.0f32 { -1.0f32 } else { sim }
+}
+
 /// Evaluate exact mean cross-entropy NLL loss of the quantized 1.58-bit `TernaryPulseModel` on `tokens`.
 pub fn eval_ternary_loss(qm: TernaryPulseModel, tokens: [u32]) -> f32 {
     if tokens.len() < 2 { return 0.0f32 }

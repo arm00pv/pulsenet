@@ -10,7 +10,7 @@ import pulsenet
 
 
 def main() -> None:
-    assert pulsenet.version_abi() == 900
+    assert pulsenet.version_abi() == 1000
     assert pulsenet.state_bytes(2, 32, 4) == 2048
     trits = [1, -1, 0, 1, -1, 1, 0, -1]
     packed = pulsenet.pack_trits(trits)
@@ -18,7 +18,7 @@ def main() -> None:
     assert pulsenet.unpack_trits(packed, len(trits)) == trits
     dot = pulsenet.bitlinear_dot(packed, [4.0, 1.0, 9.0, 2.0, 3.0, 5.0, 7.0, 1.0], 0.5)
     assert abs(dot - 3.0) < 1e-4, f"expected 3.0, got {dot}"
-    digest = pulsenet.blake3_256(b"pulsenet-v5")
+    digest = pulsenet.blake3_256(b"pulsenet-v10")
     assert len(digest) == 32
 
     pixels = [230 if (i // 16) < 8 else 20 for i in range(256)]
@@ -33,7 +33,10 @@ def main() -> None:
     aud_toks = pulsenet.encode_audio_fsq(pcm, 320)
     assert len(aud_toks) == 5 and all(1256 <= t < 2256 for t in aud_toks)
 
-    print("OK: PulseNet v0.5.0 1.58-bit BitLinear + BLAKE3 + RGB/Vision/Audio FSQ native Blood ctypes FFI SDK verified!")
+    spec_toks = pulsenet.encode_audio_spectral_fsq(pcm, 320)
+    assert len(spec_toks) == 10 and all(1256 <= t < 2256 for t in spec_toks)
+
+    print("OK: PulseNet v1.0.0 1.58-bit BitLinear + BLAKE3 + RGB/Vision/Audio + 8-Band Goertzel Spectral FSQ SDK verified!")
 
 
 if __name__ == "__main__":

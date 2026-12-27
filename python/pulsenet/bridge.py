@@ -123,6 +123,15 @@ class PulseBridge:
         ]
         self._lib.pulsenet_encode_rgb_fsq.restype = ctypes.c_uint64
 
+        self._lib.pulsenet_encode_audio_spectral_fsq.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_size_t,
+        ]
+        self._lib.pulsenet_encode_audio_spectral_fsq.restype = ctypes.c_uint64
+
     def version_abi(self) -> int:
         return int(self._lib.pulsenet_version_abi())
 
@@ -180,6 +189,15 @@ class PulseBridge:
         written = int(self._lib.pulsenet_encode_rgb_fsq(in_arr, n, int(width), int(height), p, out_arr, cap))
         return [int(out_arr[i]) for i in range(written)]
 
+    def encode_audio_spectral_fsq(self, samples: List[float], frame_size: int = 320) -> List[int]:
+        fs = max(16, int(frame_size))
+        n = len(samples)
+        in_arr = (ctypes.c_float * max(n, 1))(*samples)
+        cap = max(2, (n // fs) * 2)
+        out_arr = (ctypes.c_uint32 * cap)()
+        written = int(self._lib.pulsenet_encode_audio_spectral_fsq(in_arr, n, fs, out_arr, cap))
+        return [int(out_arr[i]) for i in range(written)]
+
 
 _DEFAULT_BRIDGE: Optional[PulseBridge] = None
 
@@ -225,3 +243,7 @@ def encode_audio_fsq(samples: List[float], frame_size: int = 320) -> List[int]:
 
 def encode_rgb_fsq(rgb: List[int] | bytes, width: int, height: int, patch_size: int = 8) -> List[int]:
     return _bridge().encode_rgb_fsq(rgb, width, height, patch_size)
+
+
+def encode_audio_spectral_fsq(samples: List[float], frame_size: int = 320) -> List[int]:
+    return _bridge().encode_audio_spectral_fsq(samples, frame_size)

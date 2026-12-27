@@ -16,6 +16,7 @@ Moves `Pulse-Audio` from synthetic beeps to **8,000 REAL 16 kHz human voice WAV 
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import math
 import os
@@ -49,8 +50,9 @@ def read_wav_16k(path: Path, target_samples: int = 16000) -> list[float]:
 
 
 class BloodAudioFFI:
-    def __init__(self, lib_path: str) -> None:
+    def __init__(self, lib_path: str, spectral: bool = False) -> None:
         self._lib = ctypes.CDLL(lib_path)
+        self.spectral = spectral
         self._lib.pulsenet_encode_audio_fsq.argtypes = [
             ctypes.POINTER(ctypes.c_float),
             ctypes.c_size_t,
@@ -59,9 +61,22 @@ class BloodAudioFFI:
             ctypes.c_size_t,
         ]
         self._lib.pulsenet_encode_audio_fsq.restype = ctypes.c_uint64
+        if spectral:
+            self._lib.pulsenet_encode_audio_spectral_fsq.argtypes = [
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_size_t,
+                ctypes.c_uint64,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_size_t,
+            ]
+            self._lib.pulsenet_encode_audio_spectral_fsq.restype = ctypes.c_uint64
 
     def encode_1s(self, pcm: list[float]) -> list[int]:
         in_arr = (ctypes.c_float * len(pcm))(*pcm)
+        if self.spectral:
+            out_arr = (ctypes.c_uint32 * 100)()
+            n = int(self._lib.pulsenet_encode_audio_spectral_fsq(in_arr, len(pcm), 320, out_arr, 100))
+            return [int(out_arr[i]) for i in range(n)]
         out_arr = (ctypes.c_uint32 * 50)()
         n = int(self._lib.pulsenet_encode_audio_fsq(in_arr, len(pcm), 320, out_arr, 50))
         return [int(out_arr[i]) for i in range(n)]
@@ -92,12 +107,20 @@ class ResidualFsqSpeechCodec(nn.Module):
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--spectral", action="store_true", help="Use native Blood v1.0.0 8-band Goertzel Spectral Formant FSQ (2 tok/20ms = 1.0 kbps)")
+    ap.add_argument("--skip-codec", action="store_true", help="Skip Part 1 residual codec comparison")
+    ap.add_argument("--steps", type=int, default=260)
+    ap.add_argument("--out", default="")
+    args = ap.parse_args()
+
     ds_root = Path("datasets/mini_speech_commands")
     lib_path = os.environ.get("PULSENET_LIB_PATH", "libpulsenet.so")
     device = detect_device()
 
     classes = sorted([p.name for p in ds_root.iterdir() if p.is_dir() and not p.name.startswith("_")])
-    print(f"[REAL Human Speech] Found {len(classes)} spoken command classes: {classes}", flush=True)
+    mode_tag = "8-Band Goertzel Spectral FSQ (1.0 kbps, 160x)" if args.spectral else "4-Feature Time-Domain FSQ (0.5 kbps, 320x)"
+    print(f"[REAL Human Speech | {mode_tag}] Found {len(classes)} spoken command classes: {classes}", flush=True)
 
     rng = random.Random(42)
     items: list[tuple[Path, int]] = []
@@ -108,16 +131,16 @@ def main() -> None:
             items.append((w, ci))
     rng.shuffle(items)
 
-    # Load waveforms & encode via NATIVE BLOOD 50 Hz 320x Audio FSQ!
-    ffi = BloodAudioFFI(lib_path)
+    # Load waveforms & encode via NATIVE BLOOD Audio FSQ!
+    ffi = BloodAudioFFI(lib_path, spectral=args.spectral)
     t0 = time.time()
     all_seqs: list[tuple[list[int], int]] = []
     speech_frames: list[torch.Tensor] = []
     for idx, (wp, ci) in enumerate(items):
         pcm = read_wav_16k(wp, 16000)
-        atoks = ffi.encode_1s(pcm)  # 50 discrete tokens for 1.0s real human speech!
+        atoks = ffi.encode_1s(pcm)  # 50 (time-domain) or 100 (8-band spectral) discrete tokens for 1.0s!
         all_seqs.append(([TOK_BOS_AUD] + atoks + [TOK_BOS_TXT], ci))
-        if idx < 400:
+        if not args.skip_codec and idx < 400:
             # Extract non-silent 20ms speech frames for Part 1 codec comparison
             t_pcm = torch.tensor(pcm, dtype=torch.float32).view(50, 320)
             energy = t_pcm.pow(2).mean(dim=-1)
@@ -130,27 +153,28 @@ def main() -> None:
     # =========================================================================
     # PART 1: Single-Codebook (0.5 kbps) vs 4-Codebook Residual FSQ (2.0 kbps) on REAL Human Speech!
     # =========================================================================
-    frames = torch.cat(speech_frames, dim=0).to(device)
-    split_f = int(len(frames) * 0.85)
-    tr_f, te_f = frames[:split_f], frames[split_f:]
-    print(f"\n[PART 1: Learned Residual FSQ Speech Codec on {len(frames):,} REAL 20ms Human Speech Frames]", flush=True)
-    for k_cb in (1, 4):
-        cmod = ResidualFsqSpeechCodec(320, 192, n_codebooks=k_cb).to(device)
-        copt = torch.optim.AdamW(cmod.parameters(), lr=3e-3)
-        t_c = time.time()
-        for _ in range(700):
-            bi = torch.randint(0, len(tr_f), (256,), device=device)
-            xb = tr_f[bi]
-            loss = F.mse_loss(cmod(xb), xb)
-            copt.zero_grad()
-            loss.backward()
-            copt.step()
-        with torch.no_grad():
-            rec = cmod(te_f)
-            sig_pow = te_f.pow(2).mean().item()
-            err_pow = (te_f - rec).pow(2).mean().item()
-            snr_db = 10.0 * math.log10(max(sig_pow, 1e-9) / max(err_pow, 1e-9))
-        print(f"  {k_cb}-Codebook Residual FSQ ({k_cb*0.5:.1f} kbps @ 50Hz) -> Held-Out Real Speech SNR = {snr_db:5.2f} dB ({time.time()-t_c:.1f}s)", flush=True)
+    if not args.skip_codec:
+        frames = torch.cat(speech_frames, dim=0).to(device)
+        split_f = int(len(frames) * 0.85)
+        tr_f, te_f = frames[:split_f], frames[split_f:]
+        print(f"\n[PART 1: Learned Residual FSQ Speech Codec on {len(frames):,} REAL 20ms Human Speech Frames]", flush=True)
+        for k_cb in (1, 4):
+            cmod = ResidualFsqSpeechCodec(320, 192, n_codebooks=k_cb).to(device)
+            copt = torch.optim.AdamW(cmod.parameters(), lr=3e-3)
+            t_c = time.time()
+            for _ in range(700):
+                bi = torch.randint(0, len(tr_f), (256,), device=device)
+                xb = tr_f[bi]
+                loss = F.mse_loss(cmod(xb), xb)
+                copt.zero_grad()
+                loss.backward()
+                copt.step()
+            with torch.no_grad():
+                rec = cmod(te_f)
+                sig_pow = te_f.pow(2).mean().item()
+                err_pow = (te_f - rec).pow(2).mean().item()
+                snr_db = 10.0 * math.log10(max(sig_pow, 1e-9) / max(err_pow, 1e-9))
+            print(f"  {k_cb}-Codebook Residual FSQ ({k_cb*0.5:.1f} kbps @ 50Hz) -> Held-Out Real Speech SNR = {snr_db:5.2f} dB ({time.time()-t_c:.1f}s)", flush=True)
 
     # =========================================================================
     # PART 2: `Pulse-Audio-Real` (1.58-bit Tri-LDS v3) on REAL Human Voices!
@@ -164,11 +188,11 @@ def main() -> None:
 
     model = PulseNetTriLDSv3(vocab_size=MM_VOCAB, d_model=256, n_layers=3, n_heads=8, d_ff=512).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=2.5e-3, weight_decay=0.02)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=220, eta_min=2e-4)
-    print(f"\n[PART 2: Pulse-Audio-Real (3.52M 1.58-bit Tri-LDS v3) on {len(tr_s):,} REAL Human Voice Clips]", flush=True)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.steps, eta_min=2e-4)
+    print(f"\n[PART 2: Pulse-Audio-Real (3.52M 1.58-bit Tri-LDS v3) on {len(tr_s):,} REAL Human Voice Clips | seq_len={tr_x.shape[1]}]", flush=True)
 
     t0 = time.time()
-    for step in range(1, 221):
+    for step in range(1, args.steps + 1):
         bi = torch.randint(0, len(tr_x), (64,), device=device)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             logits = model(tr_x[bi])[:, -1, : len(classes)]
@@ -178,9 +202,9 @@ def main() -> None:
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         sched.step()
-        if step in (1, 110, 220):
+        if step in (1, args.steps // 2, args.steps):
             acc = (logits.argmax(dim=-1) == tr_y[bi]).float().mean().item() * 100.0
-            print(f"  real-speech step {step:3d}/220 | loss={loss.item():.3f} | train_acc={acc:.1f}% | {time.time()-t0:.1f}s", flush=True)
+            print(f"  real-speech step {step:3d}/{args.steps} | loss={loss.item():.3f} | train_acc={acc:.1f}% | {time.time()-t0:.1f}s", flush=True)
 
     model.eval()
     correct = 0
@@ -189,10 +213,11 @@ def main() -> None:
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 preds = model(te_x[bi : bi + 64])[:, -1, : len(classes)].argmax(dim=-1)
             correct += int((preds == te_y[bi : bi + 64]).sum().item())
-    out_p = Path("pulse_audio_real_speech.pnet")
+    default_out = "pulse_audio_spectral_real.pnet" if args.spectral else "pulse_audio_real_speech.pnet"
+    out_p = Path(args.out if args.out else default_out)
     nb = export_pnet_v3(model, out_p)
     print(
-        f"\n[REAL HUMAN SPEECH HELD-OUT 8-CLASS ACCURACY] {correct}/{len(te_s)} ({100*correct/len(te_s):.1f}% vs 12.5% random!) | "
+        f"\n[REAL HUMAN SPEECH HELD-OUT 8-CLASS ACCURACY ({mode_tag})] {correct}/{len(te_s)} ({100*correct/len(te_s):.1f}% vs 12.5% random!) | "
         f"Exported `{out_p}` ({nb/1024:.1f} KiB, 1.58-bit BLAKE3!)",
         flush=True,
     )
