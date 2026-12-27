@@ -40,9 +40,12 @@ typedef struct {
     float *lm_bias;
 } PulseModel;
 
-/* Lightweight BloodTok `.btok` token table for BPE decode on edge devices */
+/* Lightweight BloodTok `.btok` token table + BPE merge encoder/decoder for edge devices */
 typedef struct {
     uint32_t vocab_size;
+    uint32_t merge_count;
+    uint32_t *merge_l;
+    uint32_t *merge_r;
     uint8_t **pieces;
     uint32_t *lens;
 } BtokVocab;
@@ -78,6 +81,9 @@ static int load_btok(const char *path, BtokVocab *v) {
     uint32_t nlen = rd_u32(buf, &pos);
     pos += nlen;
     uint32_t mcount = rd_u32(buf, &pos);
+    v->merge_count = mcount;
+    v->merge_l = (uint32_t *)calloc(mcount + 1, sizeof(uint32_t));
+    v->merge_r = (uint32_t *)calloc(mcount + 1, sizeof(uint32_t));
     uint32_t cap = 256 + mcount + 64;
     v->pieces = (uint8_t **)calloc(cap, sizeof(uint8_t *));
     v->lens = (uint32_t *)calloc(cap, sizeof(uint32_t));
@@ -90,6 +96,8 @@ static int load_btok(const char *path, BtokVocab *v) {
     for (uint32_t i = 0; i < mcount; i++) {
         uint32_t l = rd_u32(buf, &pos);
         uint32_t r = rd_u32(buf, &pos);
+        v->merge_l[i] = l;
+        v->merge_r[i] = r;
         uint32_t tot = v->lens[l] + v->lens[r];
         v->pieces[cur] = (uint8_t *)malloc(tot);
         memcpy(v->pieces[cur], v->pieces[l], v->lens[l]);
@@ -109,6 +117,25 @@ static int load_btok(const char *path, BtokVocab *v) {
     v->vocab_size = cur;
     free(buf);
     return 0;
+}
+
+static size_t encode_btok(const BtokVocab *v, const char *text, uint32_t *out_ids) {
+    size_t n = strlen(text);
+    for (size_t i = 0; i < n; i++) out_ids[i] = (uint8_t)text[i];
+    for (uint32_t mi = 0; mi < v->merge_count && n >= 2; mi++) {
+        uint32_t l = v->merge_l[mi], r = v->merge_r[mi], nid = 256u + mi;
+        size_t w = 0;
+        for (size_t i = 0; i < n; ) {
+            if (i + 1 < n && out_ids[i] == l && out_ids[i + 1] == r) {
+                out_ids[w++] = nid;
+                i += 2;
+            } else {
+                out_ids[w++] = out_ids[i++];
+            }
+        }
+        n = w;
+    }
+    return n;
 }
 
 static TernaryMatrix rd_tmat(const uint8_t *b, size_t *p) {
@@ -326,7 +353,15 @@ int main(int argc, char **argv) {
     clock_gettime(CLOCK_MONOTONIC, &t0);
     uint32_t next_tok = 0;
     size_t plen = strlen(prompt);
-    for (size_t i = 0; i < plen; i++) next_tok = forward_step(&m, state, (uint8_t)prompt[i], logits, scratch);
+    uint32_t *pids = (uint32_t *)malloc((plen + 1) * sizeof(uint32_t));
+    size_t p_tok_n = plen;
+    if (has_btok) {
+        p_tok_n = encode_btok(&btok, prompt, pids);
+    } else {
+        for (size_t i = 0; i < plen; i++) pids[i] = (uint8_t)prompt[i];
+    }
+    for (size_t i = 0; i < p_tok_n; i++) next_tok = forward_step(&m, state, pids[i], logits, scratch);
+    free(pids);
 
     printf("%s", prompt);
     for (int i = 0; i < max_tok; i++) {
@@ -339,9 +374,9 @@ int main(int argc, char **argv) {
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
-    double tps = (double)(plen + (size_t)max_tok) / (ms / 1000.0);
-    printf("\n\n[PulseNet Edge C11 v0.3.0] d=%u L=%u H=%u d_ff=%u | O(1) state=%zu B (0 KV cache) | %.1f ms (%.1f tok/s)\n",
-           m.d_model, m.n_layers, m.n_heads, m.d_ff, state_n * sizeof(float), ms, tps);
+    double tps = (double)(p_tok_n + (size_t)max_tok) / (ms / 1000.0);
+    printf("\n\n[PulseNet Edge C11 v0.7.0] d=%u L=%u H=%u d_ff=%u | vocab=%u (%s) | O(1) state=%zu B (0 KV cache) | %.1f ms (%.1f tok/s)\n",
+           m.d_model, m.n_layers, m.n_heads, m.d_ff, m.vocab_size, has_btok ? "BloodTok BPE" : "byte", state_n * sizeof(float), ms, tps);
     free(state);
     free(logits);
     free(scratch);
