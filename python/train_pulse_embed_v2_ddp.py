@@ -40,12 +40,18 @@ from train_pulse_embed_rx9060xt import BtokLoader, encode_batch_embeddings, pad_
 from train_pulse_embed_v2_msmarco import read_qrels_tsv
 
 
-def gather_with_grad(t: torch.Tensor, world_size: int, rank: int) -> torch.Tensor:
+def gather_with_grad(t: torch.Tensor, world_size: int, rank: int, use_cpu_comm: bool = False) -> torch.Tensor:
     """All-gather embeddings across GPUs while preserving exact autograd on local rank's slice!"""
     if world_size == 1:
         return t
-    gathered = [torch.empty_like(t) for _ in range(world_size)]
-    dist.all_gather(gathered, t.detach())
+    if use_cpu_comm:
+        t_cpu = t.detach().cpu()
+        gathered_cpu = [torch.empty_like(t_cpu) for _ in range(world_size)]
+        dist.all_gather(gathered_cpu, t_cpu)
+        gathered = [g.to(t.device) for g in gathered_cpu]
+    else:
+        gathered = [torch.empty_like(t) for _ in range(world_size)]
+        dist.all_gather(gathered, t.detach())
     gathered[rank] = t
     return torch.cat(gathered, dim=0)
 
@@ -62,6 +68,7 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=24)
     ap.add_argument("--steps", type=int, default=3000)
     ap.add_argument("--lr", type=float, default=2.2e-3)
+    ap.add_argument("--backend", default="gloo", choices=["gloo", "nccl"])
     ap.add_argument("--pnet-out", default="/home/zixen15/pulsenet-blood/pulse_embed_v2_1_beir_768d.pnet")
     ap.add_argument("--btok-path", default="/home/zixen15/pulsenet-blood/pulse_embed_v2_8k.btok")
     args = ap.parse_args()
@@ -71,9 +78,10 @@ def main() -> None:
     rank = int(os.environ.get("RANK", "0"))
     is_main = rank == 0
 
+    use_cpu_comm = args.backend == "gloo"
     if world_size > 1:
         torch.cuda.set_device(local_rank)
-        dist.init_process_group(backend="nccl")
+        dist.init_process_group(backend=args.backend)
     device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
 
     if is_main:
@@ -258,7 +266,12 @@ def main() -> None:
     ).to(device)
     if world_size > 1:
         for p in base_model.parameters():
-            dist.broadcast(p.data, src=0)
+            if use_cpu_comm:
+                buf = p.data.cpu()
+                dist.broadcast(buf, src=0)
+                p.data.copy_(buf.to(device))
+            else:
+                dist.broadcast(p.data, src=0)
     model = base_model
 
     if is_main:
@@ -315,20 +328,32 @@ def main() -> None:
             he_loc = encode_batch_embeddings(base_model, h_ids, h_l)
 
             # Cross-GPU All-Gather -> 48 global queries x 96 global (pos + hard-neg) candidates!
-            qe = gather_with_grad(qe_loc, world_size, rank)
-            de = gather_with_grad(de_loc, world_size, rank)
-            he = gather_with_grad(he_loc, world_size, rank)
+            qe = gather_with_grad(qe_loc, world_size, rank, use_cpu_comm)
+            de = gather_with_grad(de_loc, world_size, rank, use_cpu_comm)
+            he = gather_with_grad(he_loc, world_size, rank, use_cpu_comm)
 
             if world_size > 1:
-                qt_all = [torch.empty_like(qt_v) for _ in range(world_size)]
-                dt_all = [torch.empty_like(dt_v) for _ in range(world_size)]
-                ht_all = [torch.empty_like(ht_v) for _ in range(world_size)]
-                dist.all_gather(qt_all, qt_v)
-                dist.all_gather(dt_all, dt_v)
-                dist.all_gather(ht_all, ht_v)
-                qt_g = torch.cat(qt_all, dim=0)
-                dt_g = torch.cat(dt_all, dim=0)
-                ht_g = torch.cat(ht_all, dim=0)
+                if use_cpu_comm:
+                    qt_c, dt_c, ht_c = qt_v.cpu(), dt_v.cpu(), ht_v.cpu()
+                    qt_all = [torch.empty_like(qt_c) for _ in range(world_size)]
+                    dt_all = [torch.empty_like(dt_c) for _ in range(world_size)]
+                    ht_all = [torch.empty_like(ht_c) for _ in range(world_size)]
+                    dist.all_gather(qt_all, qt_c)
+                    dist.all_gather(dt_all, dt_c)
+                    dist.all_gather(ht_all, ht_c)
+                    qt_g = torch.cat(qt_all, dim=0).to(device)
+                    dt_g = torch.cat(dt_all, dim=0).to(device)
+                    ht_g = torch.cat(ht_all, dim=0).to(device)
+                else:
+                    qt_all = [torch.empty_like(qt_v) for _ in range(world_size)]
+                    dt_all = [torch.empty_like(dt_v) for _ in range(world_size)]
+                    ht_all = [torch.empty_like(ht_v) for _ in range(world_size)]
+                    dist.all_gather(qt_all, qt_v)
+                    dist.all_gather(dt_all, dt_v)
+                    dist.all_gather(ht_all, ht_v)
+                    qt_g = torch.cat(qt_all, dim=0)
+                    dt_g = torch.cat(dt_all, dim=0)
+                    ht_g = torch.cat(ht_all, dim=0)
             else:
                 qt_g, dt_g, ht_g = qt_v, dt_v, ht_v
 
@@ -358,15 +383,25 @@ def main() -> None:
 
         opt.zero_grad()
         loss.backward()
-        # Manual gradient AllReduce across GPUs (exact DDP sync even with custom multi-forward!)
+        # Exact Dual-GPU Gradient AllReduce (packed flat vector for gloo = 1 fast call!)
         if world_size > 1:
-            for p in base_model.parameters():
-                if p.grad is not None:
+            params_with_grad = [p for p in base_model.parameters() if p.grad is not None]
+            if log_temp.grad is not None:
+                params_with_grad.append(log_temp)
+            if use_cpu_comm:
+                flat = torch.cat([p.grad.detach().reshape(-1) for p in params_with_grad]).cpu()
+                dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+                flat.div_(world_size)
+                flat_gpu = flat.to(device)
+                off = 0
+                for p in params_with_grad:
+                    n = p.grad.numel()
+                    p.grad.copy_(flat_gpu[off : off + n].view_as(p.grad))
+                    off += n
+            else:
+                for p in params_with_grad:
                     dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
                     p.grad.div_(world_size)
-            if log_temp.grad is not None:
-                dist.all_reduce(log_temp.grad, op=dist.ReduceOp.SUM)
-                log_temp.grad.div_(world_size)
         torch.nn.utils.clip_grad_norm_(base_model.parameters(), 1.0)
         opt.step()
         sched.step()
