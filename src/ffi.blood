@@ -1,10 +1,10 @@
 namespace pulsenet.ffi
 
-// Zero-`std.Unsafe` C-ABI Exports for PulseNet v0.4.0 (`pulsenet.dll` / `libpulsenet.so` / `libpulsenet.dylib`).
+// Zero-`std.Unsafe` C-ABI Exports for PulseNet v0.5.0 (`pulsenet.dll` / `libpulsenet.so` / `libpulsenet.dylib`).
 
 @export("pulsenet_version_abi")
 pub fn pulsenet_version_abi() -> u32 {
-    400
+    500
 }
 
 @export("pulsenet_state_bytes")
@@ -76,6 +76,21 @@ pub fn pulsenet_encode_audio_fsq(
     mut out_tokens: [u32],
 ) -> u64 {
     let (toks, _) = pulsenet.codec.encode_audio_frames(samples, frame_size)
+    let n = std.num.min(toks.len(), out_tokens.len())
+    for i in 0..n { out_tokens[i] = toks[i] }
+    n
+}
+
+/// Encode an `H x W x 3` interleaved RGB color image into FSQ Vision tokens `[256..1255]` (`192x` compression @ 8x8).
+@export("pulsenet_encode_rgb_fsq")
+pub fn pulsenet_encode_rgb_fsq(
+    rgb: [u8],
+    width: u64,
+    height: u64,
+    patch_size: u64,
+    mut out_tokens: [u32],
+) -> u64 {
+    let toks = pulsenet.codec.encode_rgb_image_patches(rgb, width, height, patch_size)
     let n = std.num.min(toks.len(), out_tokens.len())
     for i in 0..n { out_tokens[i] = toks[i] }
     n

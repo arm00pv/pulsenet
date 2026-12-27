@@ -19,15 +19,16 @@ priv fn has_flag(args: [str], flag: str) -> bool {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    print_line("PulseNet v0.2.0 — Multi-Head 1.58-bit Ternary Liquid-Delta Non-Transformer AI (Native Blood)")?
+    print_line("PulseNet v0.5.0 — Multimodal 1.58-bit Liquid-Delta AI & Learned Neural FSQ Codecs (Native Blood)")?
     print_line("")?
     print_line("Usage: pulsenet <command> [options]")?
     print_line("")?
     print_line("Commands:")?
     print_line("  bench       [--json]                                       Train with STE QAT + AdamW, verify 1.58-bit parity & .pnet v3")?
-    print_line("  codec-bench [--json]                                       Benchmark native Blood Vision, Video-Delta & Audio FSQ Codecs")?
-    print_line("  train    <file> [--epochs 40] [--heads 4] [--out F.pnet] Train on corpus & save BLAKE3 1.58-bit .pnet v2 checkpoint")?
-    print_line("  generate --model F.pnet --prompt TEXT [--max-tokens 48] Run addition-only 1.58-bit ternary inference")?
+    print_line("  codec-bench [--json]                                       Benchmark native Blood Vision, RGB, Video-Delta & Audio FSQ Codecs")?
+    print_line("  codec-eval  --pcodec F.pcodec [--json]                     Evaluate a BLAKE3-verified Learned Neural FSQ Codec (.pcodec v1)")?
+    print_line("  train    <file> [--epochs 40] [--heads 4] [--out F.pnet]   Train on corpus & save BLAKE3 1.58-bit .pnet v3 checkpoint")?
+    print_line("  generate --model F.pnet --prompt TEXT [--max-tokens 48]    Run addition-only 1.58-bit ternary inference")?
     print_line("  serve    [--port 8795] [--d-model 32] [--layers 2] [--heads 4]")?
     print_line("  version")?
 }
@@ -78,7 +79,7 @@ priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError
         return
     }
 
-    print_line("PulseNet v0.4.0 (Blood Native) -- Multi-Head 1.58-bit Liquid-Delta + SwiGLU + FSQ Multimodal")?
+    print_line("PulseNet v0.5.0 (Blood Native) -- Multi-Head 1.58-bit Liquid-Delta + SwiGLU + Learned FSQ Codecs")?
     print_line("===============================================================================================")?
     print_line("  Architecture    : Tri-LDS v3 (d=${cfg.d_model}, d_ff=${cfg.d_ff}, L=${cfg.n_layers}, H=${cfg.n_heads}, params=${params}, O(1) state=${st_bytes}B, 0 KV cache)")?
     print_line("  STE QAT + AdamW : ${rep.steps} epochs | STE ppl ${rep.initial_ppl} -> ${rep.final_ppl} | Deployed 1.58-bit ppl=${rep.ternary_ppl}")?
@@ -107,7 +108,19 @@ priv fn run_codec_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.I
     let recon_img = pulsenet.codec.decode_image_patches(img_tok0, w, h, 8)
     let (vid_delta, vid_st) = pulsenet.codec.encode_video_frame_delta(img_tok0, img_tok1)
 
-    // 2. Audio: 1 second of 16 kHz PCM audio (16,000 samples) -> 50 FSQ tokens (320x compression!)
+    // 2. Full-Color RGB Vision 64x64x3 -> 8x8 patches = 64 FSQ tokens (192x compression!)
+    let rgb_img: Vec<u8> = Vec.with_capacity(w * h * 3)
+    for y in 0..h {
+        for x in 0..w {
+            rgb_img.push(((x * 4) % 256).to_u8())
+            rgb_img.push(((y * 4) % 256).to_u8())
+            rgb_img.push((((x + y) * 2) % 256).to_u8())
+        }
+    }
+    let rgb_tok = pulsenet.codec.encode_rgb_image_patches(rgb_img, w, h, 8)
+    let recon_rgb = pulsenet.codec.decode_rgb_image_patches(rgb_tok, w, h, 8)
+
+    // 3. Audio: 1 second of 16 kHz PCM audio (16,000 samples) -> 50 FSQ tokens (320x compression!)
     let pcm: Vec<f32> = Vec.with_capacity(16000)
     for i in 0u64..16000u64 {
         let p = (i % 32).to_f32() / 32.0f32
@@ -117,20 +130,74 @@ priv fn run_codec_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.I
     let (aud_tok, aud_st) = pulsenet.codec.encode_audio_frames(pcm, 320)
     let recon_aud = pulsenet.codec.decode_audio_frames(aud_tok, 320)
 
-    // 3. Unified early-fusion multimodal stream
+    // 4. Unified early-fusion multimodal stream + .pcodec v1 roundtrip verification
     let txt_tok = pulsenet.model.bytes_to_ids("scene: moving object + 500Hz tone")
     let mm_stream = pulsenet.codec.pack_multimodal_stream(img_tok0, aud_tok, txt_tok)
+    let demo_nc = pulsenet.codec.NeuralFsqCodec.new_seeded(1, 16, 32, 42)
+    let pcodec_blob = pulsenet.codec.serialize_pcodec(demo_nc)
+    let pcodec_ok = (try pulsenet.codec.deserialize_pcodec(pcodec_blob.view_of())).is_ok()
 
     if as_json {
-        print_line("{\"engine\":\"pulsenet-codec\",\"version\":\"0.4.0\",\"vocab_size\":${pulsenet.codec.MULTIMODAL_VOCAB_SIZE},\"vision_pixels\":${frame0.len()},\"vision_tokens\":${img_tok0.len()},\"vision_recon_bytes\":${recon_img.len()},\"video_delta_tokens\":${vid_delta.len()},\"video_skipped_patches\":${vid_st.skipped_patches},\"audio_samples\":${aud_st.raw_samples},\"audio_tokens\":${aud_st.token_count},\"audio_recon_samples\":${recon_aud.len()},\"multimodal_stream_tokens\":${mm_stream.len()}}")?
+        print_line("{\"engine\":\"pulsenet-codec\",\"version\":\"0.5.0\",\"vocab_size\":${pulsenet.codec.MULTIMODAL_VOCAB_SIZE},\"vision_pixels\":${frame0.len()},\"vision_tokens\":${img_tok0.len()},\"vision_recon_bytes\":${recon_img.len()},\"rgb_bytes\":${rgb_img.len()},\"rgb_tokens\":${rgb_tok.len()},\"rgb_recon_bytes\":${recon_rgb.len()},\"video_delta_tokens\":${vid_delta.len()},\"video_skipped_patches\":${vid_st.skipped_patches},\"audio_samples\":${aud_st.raw_samples},\"audio_tokens\":${aud_st.token_count},\"audio_recon_samples\":${recon_aud.len()},\"multimodal_stream_tokens\":${mm_stream.len()},\"pcodec_bytes\":${pcodec_blob.len()},\"pcodec_verified\":${pcodec_ok}}")?
         return
     }
-    print_line("PulseNet v0.4.0 Native Blood Multimodal FSQ Codec Benchmark")?
+    print_line("PulseNet v0.5.0 Native Blood Multimodal FSQ Codec Benchmark")?
     print_line("===========================================================")?
     print_line("  Vision FSQ Codec : ${frame0.len()} px (64x64) -> ${img_tok0.len()} tokens (64x compression, recon=${recon_img.len()} px)")?
+    print_line("  RGB Color FSQ    : ${rgb_img.len()} B (64x64x3) -> ${rgb_tok.len()} tokens (192x compression, recon=${recon_rgb.len()} B)")?
     print_line("  Video Delta Codec: ${img_tok1.len()} patches -> ${vid_delta.len()} delta tokens (${vid_st.skipped_patches} static patches skipped!)")?
     print_line("  Audio 50Hz FSQ   : ${aud_st.raw_samples} PCM samples (1s @ 16kHz) -> ${aud_st.token_count} tokens (320x compression, recon=${recon_aud.len()} samples)")?
+    print_line("  Learned .pcodec  : ${pcodec_blob.len()} B BLAKE3-verified=${pcodec_ok} (int8 MLP+FSQ ready)")?
     print_line("  Unified Stream   : Vision + Audio + Text fused into ${mm_stream.len()} tokens (vocab=${pulsenet.codec.MULTIMODAL_VOCAB_SIZE})")?
+}
+
+priv fn run_codec_eval(pcodec_path: str, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match try pulsenet.codec.load_pcodec_file(pcodec_path) {
+        .Ok(nc) => {
+            // Deterministic rich 32x32 synthetic texture test (diagonal stripes + smooth gradient + checkerboard)
+            let w: u64 = 32
+            let h: u64 = 32
+            let img: Vec<u8> = Vec.with_capacity(w * h)
+            for y in 0..h {
+                for x in 0..w {
+                    let v: u64 = if y < 16 && x < 16 {
+                        if ((x + y) % 4) < 2 { 235 } else { 20 }
+                    } else if y < 16 {
+                        (x * 8) % 256
+                    } else if x < 16 {
+                        if ((x / 2 + y / 2) % 2) == 0 { 220 } else { 35 }
+                    } else {
+                        ((x * 5 + y * 9) % 256)
+                    }
+                    img.push(v.to_u8())
+                }
+            }
+            let p: u64 = if nc.in_dim == 64 { 8 } else { 4 }
+            let (ntoks, _, neural_mse) = pulsenet.codec.eval_neural_image_codec(nc, img, w, h, p)
+            // Compare against hand-crafted 2D-Haar FSQ at the exact same patch size & bitrate!
+            let htoks = pulsenet.codec.encode_image_patches(img, w, h, p)
+            let hrecon = pulsenet.codec.decode_image_patches(htoks, w, h, p)
+            let h_sq: f32 = 0.0f32
+            for i in 0..img.len() {
+                let d = hrecon[i].to_f32() - img[i].to_f32()
+                h_sq += d * d
+            }
+            let haar_mse = h_sq / img.len().to_f32()
+            if as_json {
+                print_line("{\"pcodec_verified\":true,\"in_dim\":${nc.in_dim},\"hidden_dim\":${nc.hidden_dim},\"tokens\":${ntoks.len()},\"neural_fsq_mse\":${neural_mse},\"haar_fsq_mse\":${haar_mse}}")?
+            } else {
+                print_line("PulseNet v0.5.0 Native Blood Learned `.pcodec v1` Evaluation (BLAKE3 Verified)")?
+                print_line("  Codec Layout     : modality=${nc.modality}, in_dim=${nc.in_dim} (${p}x${p} patch), hidden=${nc.hidden_dim}, tokens=${ntoks.len()}")?
+                print_line("  Learned Neural   : MSE = ${neural_mse} (int8 MLP + FSQ executed natively in Blood)")?
+                print_line("  Hand-Crafted Haar: MSE = ${haar_mse} (same bitrate: 10 bits/patch)")?
+            }
+            0
+        }
+        .Err(_) => {
+            print_line("pulsenet: failed to load or verify BLAKE3 .pcodec file `${pcodec_path}`")?
+            1
+        }
+    }
 }
 
 pub fn main() -> u8 {
@@ -145,9 +212,27 @@ pub fn main() -> u8 {
                 print_usage()?
             } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
                 let abi = pulsenet.ffi.pulsenet_version_abi()
-                print_line("pulsenet 0.4.0 (abi=${abi}, Blood native Tri-LDS v4 Multimodal 1.58-bit SSM + FSQ Codecs)")?
+                print_line("pulsenet 0.5.0 (abi=${abi}, Blood native Tri-LDS v4 Multimodal 1.58-bit SSM + Learned Neural FSQ .pcodec)")?
             } else if cmd == "codec-bench" {
                 run_codec_bench(as_json)?
+            } else if cmd == "codec-eval" {
+                let pcodec_path = "codec.pcodec"
+                let i: u64 = 1
+                while i < args.len() {
+                    if args[i] == "--pcodec" && i + 1 < args.len() {
+                        pcodec_path = args[i + 1].clone()
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                exit_code = run_codec_eval(pcodec_path, as_json)?
+            } else if cmd == "codec-init" {
+                let out_path = "demo.pcodec"
+                if args.len() >= 3 && args[1] == "--out" { out_path = args[2].clone() }
+                let nc = pulsenet.codec.NeuralFsqCodec.new_seeded(1, 16, 64, 42)
+                let nb = pulsenet.codec.save_pcodec_file(nc, out_path)?
+                print_line("Saved BLAKE3-verified .pcodec v1 -> ${out_path} (${nb} B)")?
             } else if cmd == "train" {
                 if args.len() < 2 {
                     print_line("Usage: pulsenet train <file> [--epochs 40] [--heads 4] [--out model.pnet]")?

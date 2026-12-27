@@ -43,7 +43,8 @@ test "model: Multi-Head STE QAT + AdamW converges WITH deployed 1.58-bit ternary
 test "server: Neural Lab HTTP endpoints (/health, /stats, /v1/train, /v1/generate, /v1/draft, /ui)" {
     let cfg = pulsenet.model.PulseConfig { vocab_size: 128, d_model: 16, n_layers: 1, n_heads: 4, seed: 11 }
     let srv = pulsenet.server.PulseServer.new(cfg)
-    assert pulsenet.server.handle_request(mut srv, "GET", "/health", "").body.contains("Tri-LDS-v2-MultiHead-1.58bit")
+    assert pulsenet.server.handle_request(mut srv, "GET", "/health", "").body.contains("Tri-LDS-v4-Multimodal-1.58bit")
+    assert pulsenet.server.handle_request(mut srv, "POST", "/v1/codec/bench", "").body.contains("\"rgb_compression\":\"192x\"")
     assert pulsenet.server.handle_request(mut srv, "GET", "/ui", "").body.contains("PulseNet")
 
     let tr = pulsenet.server.handle_request(
@@ -72,7 +73,7 @@ test "server: Neural Lab HTTP endpoints (/health, /stats, /v1/train, /v1/generat
 }
 
 test "ffi: zero-Unsafe C-ABI exports match BitLinear ternary ops and BLAKE3 signing" {
-    assert pulsenet.ffi.pulsenet_version_abi() == 400
+    assert pulsenet.ffi.pulsenet_version_abi() == 500
     assert pulsenet.ffi.pulsenet_state_bytes(2, 32, 4) == 2048
     let trits: Vec<i8> = [1i8, -1i8, 0i8, 1i8]
     let packed: Vec<u8> = [0u8, 0u8]
@@ -245,5 +246,60 @@ test "verify: property proof that Vision & Audio FSQ tokens stay strictly inside
         let vis_tok = pulsenet.codec.TOK_VISION_BASE + c
         let aud_tok = pulsenet.codec.TOK_AUDIO_BASE + c
         vis_tok >= 256 && vis_tok < 1256 && aud_tok >= 1256 && aud_tok < 2256
+    }
+}
+
+test "codec: RGB YCbCr FSQ 192x compression + Learned NeuralFsqCodec .pcodec v1 save/eval" {
+    let rgb: Vec<u8> = Vec.with_capacity(64 * 3)
+    for i in 0u64..64u64 {
+        rgb.push(((i * 4) % 256).to_u8())
+        rgb.push(120u8)
+        rgb.push((255u64 - ((i * 3) % 256)).to_u8())
+    }
+    let toks = pulsenet.codec.encode_rgb_image_patches(rgb, 8, 8, 4)
+    assert toks.len() == 4
+    let recon = pulsenet.codec.decode_rgb_image_patches(toks, 8, 8, 4)
+    assert recon.len() == 64 * 3
+
+    let nc = pulsenet.codec.NeuralFsqCodec.new_seeded(1, 16, 16, 123)
+    let img: Vec<u8> = Vec.with_capacity(64)
+    for i in 0u64..64u64 { img.push((i * 4).to_u8()) }
+    let (ntoks, nrecon, mse) = pulsenet.codec.eval_neural_image_codec(nc, img, 8, 8, 4)
+    assert ntoks.len() == 4 && nrecon.len() == 64 && mse >= 0.0f32 && mse == mse
+}
+
+test "verify: property proof of Learned .pcodec v1 BLAKE3 roundtrip & single-bit tamper rejection (100 trials)" {
+    let nc = pulsenet.codec.NeuralFsqCodec.new_seeded(1, 16, 16, 777)
+    let blob = pulsenet.codec.serialize_pcodec(nc)
+    let bv = blob.view_of()
+    verify.property(seed: 6008, trials: 100) { mut t =>
+        let Some(restored) = (try pulsenet.codec.deserialize_pcodec(bv)).ok() else { return false }
+        let x: Vec<f32> = Vec.with_capacity(16)
+        for _ in 0..16 {
+            x.push((t.uint_span(0, 200).to_i64() - 100).to_f32() * 0.01f32)
+        }
+        let t1 = nc.encode_patch(x)
+        let t2 = restored.encode_patch(x)
+        if t1 != t2 { return false }
+        let d1 = nc.decode_token(t1)
+        let d2 = restored.decode_token(t2)
+        if d1 != d2 { return false }
+
+        let flip_idx = t.uint_span(8, bv.len() - 1)
+        let bad = std.bytes.Bytes.with_capacity(bv.len())
+        for i in 0..bv.len() {
+            if i == flip_idx { bad.push_byte(bv[i] ^ 1) } else { bad.push_byte(bv[i]) }
+        }
+        let err = try pulsenet.codec.deserialize_pcodec(bad.view_of())
+        err is .Err(pulsenet.codec.PcodecError.ChecksumMismatch)
+    }
+}
+
+test "verify: property proof that RGB YCbCr FSQ tokens stay strictly in Vision band [256..1255] (100 trials)" {
+    verify.property(seed: 6009, trials: 100) { mut t =>
+        let rgb: Vec<u8> = Vec.with_capacity(16 * 3)
+        for _ in 0..48 { rgb.push(t.uint_span(0, 255).to_u8()) }
+        let toks = pulsenet.codec.encode_rgb_image_patches(rgb, 4, 4, 4)
+        toks.len() == 1 && toks[0] >= 256 && toks[0] < 1256
     }
 }

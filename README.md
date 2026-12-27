@@ -1,10 +1,13 @@
-# PulseNet (`v0.4.0`) — Multimodal 1.58-bit Ternary Liquid-Delta Non-Transformer AI Architecture & Native FSQ Codecs
+# PulseNet (`v0.5.0`) — Multimodal 1.58-bit Ternary Liquid-Delta Non-Transformer AI Architecture & Learned Neural FSQ Codecs
 
-**100% Native [Blood](https://blood-lang.org/) (`v0.0.24`)** • **Zero Transformers / Zero KV Cache** • **Native Multimodal FSQ Codecs (Vision + Video-Delta + 50 Hz Audio)** • **AMD RX 9060 XT -> Raspberry Pi 4 ARM64 Pipeline** • **Zero `std.Unsafe`** • **Formally Verified (`pkg/verify`, 800 trials)**
+**100% Native [Blood](https://blood-lang.org/) (`v0.0.24`)** • **Zero Transformers / Zero KV Cache** • **Learned Neural FSQ Codecs (`.pcodec v1`, RGB 192×, Audio 320×)** • **AMD RX 9060 XT -> Raspberry Pi 4 ARM64 Pipeline** • **Zero `std.Unsafe`** • **Formally Verified (`pkg/verify`, 1,000 trials)**
 
 PulseNet (**Tri-LDS v3/v4**) is Pillar #5 of the native Blood AI stack alongside **[ZapD](https://github.com/arm00pv/zapd)**, **[VaultIR](https://github.com/arm00pv/vaultir)**, **[CageMCP](https://github.com/arm00pv/cagemcp)**, and **[BloodTok](https://github.com/arm00pv/bloodtok)**.
 
-## What's New in `v0.4.0` (Native Blood Multimodal FSQ Codecs + Tri-LDS v3)
+## What's New in `v0.5.0` (Learned Neural `.pcodec v1` + RGB 192× + Log-Freq Audio + Interactive Codec Lab)
+- **Learned Neural FSQ Codec Format (`.pcodec v1`):** Train learned 2-layer SiLU MLP + FSQ (`levels [8,5,5,5]`) encoders/decoders on an AMD RX 9060 XT (`python/train_neural_pcodec_rx9060xt.py`), quantize to per-row `int8`, BLAKE3-sign via native Blood `libpulsenet.so`, and run natively in pure Blood (`pulsenet codec-eval --pcodec model.pcodec`).
+- **RGB Color Vision FSQ (`192×` compression on `8×8×3` patches)** + **Calibrated Sqrt-Frequency 50 Hz Audio FSQ (`320×` compression @ 16 kHz)** + **Interactive Multimodal Codec Lab** on `:8795/ui` (`POST /v1/codec/bench`).
+- **1,000 Formal `pkg/verify` Property Proof Trials** covering 2-bit ternary bijection, BitLinear FP32 equivalence, `safe_rsqrt` positivity, Liquid-Delta boundedness, `.pnet` & `.pcodec` single-bit BLAKE3 tamper rejection, FSQ mixed-radix bijection, and disjoint Vision/RGB/Audio vocab bands.
 - **Native Blood Multimodal FSQ Codec Engine (`src/codec.blood`):** Built on **Finite Scalar Quantization (FSQ, Google DeepMind ICLR 2024)** — zero codebook collapse, exact mixed-radix bijection (formally proven via `pkg/verify`), unified `2,264`-token early-fusion vocabulary:
   - **Vision FSQ Codec (`[256..1255]`):** 2D-Haar patch projection + `[8, 5, 5, 5]` FSQ (`64×` pixel-to-token compression for `8×8` patches) with inverse reconstruction.
   - **Video Temporal Delta-Patch Codec:** Compares consecutive frame token grids and elides unchanged background patches (`TOK_VID_SKIP`), pairing natively with Tri-LDS delta-rule memory.

@@ -1,6 +1,6 @@
 namespace pulsenet.codec
 
-// Native Blood Zero-Dependency Multimodal Neural Codec Engine (Vision + Audio + Video Delta).
+// Native Blood Zero-Dependency Multimodal Neural Codec Engine (Vision + RGB + Video-Delta + Audio + Learned `.pcodec v1`).
 // Built on **Finite Scalar Quantization (FSQ, Google DeepMind ICLR 2024)** — zero codebook collapse,
 // exact mixed-radix discrete token bijection, deterministic O(N) execution on CPU & Raspberry Pi 4!
 //
@@ -28,11 +28,22 @@ pub struct CodecStats {
     pub compression_ratio_x10: u64
 }
 
+pub enum PcodecError {
+    BadMagic
+    Truncated
+    ChecksumMismatch
+    Io(std.sys.IoError)
+}
+
 /// Fast deterministic `tanh(x)` via `safe_exp` (bounded in `(-1, 1)`, zero external libm).
 pub fn fast_tanh(x: f32) -> f32 {
     let c = if x > 10.0f32 { 10.0f32 } else if x < -10.0f32 { -10.0f32 } else { x }
     let e2 = pulsenet.bitlinear.safe_exp(2.0f32 * c)
     (e2 - 1.0f32) / (e2 + 1.0f32)
+}
+
+priv fn silu(x: f32) -> f32 {
+    x * pulsenet.bitlinear.sigmoid(x)
 }
 
 /// **Finite Scalar Quantization (FSQ) Encoder**:
@@ -90,15 +101,10 @@ pub fn fsq_unpack_indices(code: u32, levels: [u32; 4]) -> [u32; 4] {
 }
 
 // =========================================================================
-// 1. VISION FSQ PATCH CODEC (Images -> Discrete Tokens `[256..1255]` -> Pixels)
+// 1. VISION FSQ PATCH CODEC (Grayscale + Full-Color RGB YCbCr -> `[256..1255]`)
 // =========================================================================
 
 /// Encode an `H x W` grayscale image (`pixels` in `0..255`) into `P x P` FSQ visual tokens (`[256..1255]`).
-/// Extracts 4 orthogonal 2D-Haar / DCT patch descriptors per patch:
-///   z0 = DC mean brightness
-///   z1 = horizontal gradient (left - right)
-///   z2 = vertical gradient (top - bottom)
-///   z3 = diagonal / texture energy
 pub fn encode_image_patches(pixels: [u8], width: u64, height: u64, patch_size: u64) -> Vec<u32> {
     let p = std.num.max(2u64, patch_size)
     let gx = width / p
@@ -172,12 +178,97 @@ pub fn decode_image_patches(tokens: [u32], width: u64, height: u64, patch_size: 
     out
 }
 
+/// Encode an `H x W x 3` interleaved RGB color image into FSQ tokens `[256..1255]` (`192x` compression on `8x8` patches!).
+/// Uses perceptual `YCbCr` color space: `z0=Y_luma, z1=Cb_blue_chroma, z2=Cr_red_chroma, z3=luma_edge_gradient`.
+pub fn encode_rgb_image_patches(rgb: [u8], width: u64, height: u64, patch_size: u64) -> Vec<u32> {
+    let p = std.num.max(2u64, patch_size)
+    let gx = width / p
+    let gy = height / p
+    let half_p = p / 2
+    let inv_area = 1.0f32 / (p * p).to_f32()
+    let levels: [u32; 4] = [8u32, 5u32, 5u32, 5u32]
+    let tokens: Vec<u32> = Vec.with_capacity(gx * gy)
+
+    for py in 0..gy {
+        for px in 0..gx {
+            let y_acc: f32 = 0.0f32
+            let cb_acc: f32 = 0.0f32
+            let cr_acc: f32 = 0.0f32
+            let edge_acc: f32 = 0.0f32
+            for dy in 0..p {
+                let y = py * p + dy
+                for dx in 0..p {
+                    let x = px * p + dx
+                    let base = (y * width + x) * 3
+                    let r = if base + 2 < rgb.len() { rgb[base].to_f32() / 255.0f32 } else { 0.0f32 }
+                    let g = if base + 2 < rgb.len() { rgb[base + 1].to_f32() / 255.0f32 } else { 0.0f32 }
+                    let b = if base + 2 < rgb.len() { rgb[base + 2].to_f32() / 255.0f32 } else { 0.0f32 }
+                    let luma = (0.299f32 * r + 0.587f32 * g + 0.114f32 * b) * 2.0f32 - 1.0f32
+                    let cb = (b - (0.299f32 * r + 0.587f32 * g + 0.114f32 * b)) * 2.0f32
+                    let cr = (r - (0.299f32 * r + 0.587f32 * g + 0.114f32 * b)) * 2.0f32
+                    y_acc += luma
+                    cb_acc += cb
+                    cr_acc += cr
+                    let sx = if dx < half_p { 1.0f32 } else { -1.0f32 }
+                    edge_acc += luma * sx
+                }
+            }
+            let z0 = y_acc * inv_area * 1.6f32
+            let z1 = cb_acc * inv_area * 2.2f32
+            let z2 = cr_acc * inv_area * 2.2f32
+            let z3 = edge_acc * inv_area * 2.0f32
+            tokens.push(TOK_VISION_BASE + fsq_encode_4d(z0, z1, z2, z3, levels))
+        }
+    }
+    tokens
+}
+
+/// Reconstruct an `H x W x 3` interleaved RGB color image from FSQ visual tokens `[256..1255]`.
+pub fn decode_rgb_image_patches(tokens: [u32], width: u64, height: u64, patch_size: u64) -> Vec<u8> {
+    let p = std.num.max(2u64, patch_size)
+    let gx = width / p
+    let gy = height / p
+    let half_p = p / 2
+    let levels: [u32; 4] = [8u32, 5u32, 5u32, 5u32]
+    let out: Vec<u8> = Vec.with_capacity(width * height * 3)
+    for _ in 0..(width * height * 3) { out.push(0u8) }
+
+    let ti: u64 = 0
+    for py in 0..gy {
+        for px in 0..gx {
+            let tok = if ti < tokens.len() { tokens[ti] } else { TOK_VISION_BASE }
+            ti += 1
+            let code = if tok >= TOK_VISION_BASE { (tok - TOK_VISION_BASE) % 1000u32 } else { 0u32 }
+            let lat = fsq_decode_4d(code, levels)
+            let cb = lat[1] * 0.5f32
+            let cr = lat[2] * 0.5f32
+            for dy in 0..p {
+                let y = py * p + dy
+                for dx in 0..p {
+                    let x = px * p + dx
+                    let sx = if dx < half_p { 1.0f32 } else { -1.0f32 }
+                    let luma = (lat[0] + 0.35f32 * lat[3] * sx + 1.0f32) * 0.5f32
+                    let r = luma + 1.402f32 * cr
+                    let g = luma - 0.344136f32 * cb - 0.714136f32 * cr
+                    let b = luma + 1.772f32 * cb
+                    let base = (y * width + x) * 3
+                    let cr_u = if r < 0.0f32 { 0.0f32 } else if r > 1.0f32 { 255.0f32 } else { r * 255.0f32 }
+                    let cg_u = if g < 0.0f32 { 0.0f32 } else if g > 1.0f32 { 255.0f32 } else { g * 255.0f32 }
+                    let cb_u = if b < 0.0f32 { 0.0f32 } else if b > 1.0f32 { 255.0f32 } else { b * 255.0f32 }
+                    out[base] = cr_u.to_u8()
+                    out[base + 1] = cg_u.to_u8()
+                    out[base + 2] = cb_u.to_u8()
+                }
+            }
+        }
+    }
+    out
+}
+
 // =========================================================================
 // 2. VIDEO TEMPORAL DELTA-PATCH CODEC (Pairs with Tri-LDS Delta-Rule State!)
 // =========================================================================
 
-/// Encode two consecutive video frames (`prev_tokens` -> `curr_tokens`) into a compressed
-/// temporal delta token stream: unchanged patches emit `TOK_VID_SKIP` or are elided!
 pub fn encode_video_frame_delta(prev_tokens: [u32], curr_tokens: [u32]) -> (Vec<u32>, CodecStats) {
     let n = curr_tokens.len()
     let out: Vec<u32> = Vec.with_capacity(n + 2)
@@ -188,7 +279,6 @@ pub fn encode_video_frame_delta(prev_tokens: [u32], curr_tokens: [u32]) -> (Vec<
         if same {
             skipped += 1
         } else {
-            // Emit patch index marker + changed visual token
             out.push((i % 256).to_u32())
             out.push(curr_tokens[i])
         }
@@ -201,16 +291,13 @@ pub fn encode_video_frame_delta(prev_tokens: [u32], curr_tokens: [u32]) -> (Vec<
 }
 
 // =========================================================================
-// 3. AUDIO 50 Hz FSQ WAVEFORM CODEC (PCM Audio -> `[1256..2255]` -> PCM)
+// 3. AUDIO 50 Hz FSQ WAVEFORM CODEC (Calibrated Sub-Linear Pitch Curve!)
 // =========================================================================
 
 /// Encode raw PCM audio samples (`[-1.0, 1.0]`, e.g. 16 kHz) into `50 Hz` FSQ audio tokens (`[1256..2255]`).
 /// With `frame_size = 320` (20ms @ 16kHz), achieves **`320x` sample-to-token compression**!
-/// Extracts 4 perceptual acoustic descriptors per frame:
-///   z0 = RMS loudness (log-compressed)
-///   z1 = Zero-Crossing Rate (pitch / voiced-unvoiced spectral centroid proxy)
-///   z2 = Low-vs-High temporal energy tilt (onset / transient detector)
-///   z3 = Mean waveform polarity / harmonic symmetry
+/// Uses a calibrated perceptual sqrt-frequency ZCR curve so 0Hz / 220Hz / 880Hz / 2400Hz / 4000Hz+
+/// map cleanly into distinct FSQ frequency bins without saturation!
 pub fn encode_audio_frames(samples: [f32], frame_size: u64) -> (Vec<u32>, CodecStats) {
     let fs = std.num.max(16u64, frame_size)
     let nframes = samples.len() / fs
@@ -241,9 +328,10 @@ pub fn encode_audio_frames(samples: [f32], frame_size: u64) -> (Vec<u32>, CodecS
             }
         }
         let rms = 1.0f32 / pulsenet.bitlinear.safe_rsqrt((sq_sum * inv_fs) + 0.00001f32)
-        // Map RMS loudness into latent z0, ZCR into z1, temporal energy tilt into z2, bias into z3
+        let zcr_rate = zcr.to_f32() * inv_fs
+        let sqrt_zcr = 1.0f32 / pulsenet.bitlinear.safe_rsqrt(zcr_rate + 0.0001f32)
         let z0 = (rms * 4.0f32) - 1.2f32
-        let z1 = ((zcr.to_f32() * inv_fs) * 6.0f32) - 1.0f32
+        let z1 = (sqrt_zcr * 3.2f32) - 1.0f32
         let z2 = ((sq_second - sq_first) / (sq_sum + 0.0001f32)) * 2.0f32
         let z3 = (mean_acc * inv_fs) * 3.0f32
         tokens.push(TOK_AUDIO_BASE + fsq_encode_4d(z0, z1, z2, z3, levels))
@@ -262,14 +350,12 @@ pub fn decode_audio_frames(tokens: [u32], frame_size: u64) -> Vec<f32> {
         let code = if tok >= TOK_AUDIO_BASE { (tok - TOK_AUDIO_BASE) % 1000u32 } else { 0u32 }
         let lat = fsq_decode_4d(code, levels)
         let amp = (lat[0] + 1.0f32) * 0.35f32
-        // Target half-period derived from quantized ZCR latent lat[1]
         let cycles = 1.0f32 + (lat[1] + 1.0f32) * 8.0f32
         let tilt = lat[2]
         let dc = lat[3] * 0.1f32
         for i in 0..fs {
             let phase = (i.to_f32() / fs.to_f32()) * cycles * 2.0f32
             let frac = phase - phase.to_u64().to_f32()
-            // Triangle wave approximation (zero trig libm dependency!)
             let tri = if frac < 0.5f32 { (frac * 4.0f32) - 1.0f32 } else { 3.0f32 - (frac * 4.0f32) }
             let env = 1.0f32 + tilt * ((i.to_f32() / fs.to_f32()) - 0.5f32)
             out.push(amp * env * tri + dc)
@@ -295,4 +381,291 @@ pub fn pack_multimodal_stream(img_tokens: [u32], aud_tokens: [u32], txt_tokens: 
     }
     out.push(TOK_EOS)
     out
+}
+
+// =========================================================================
+// 4. LEARNED NEURAL FSQ CODEC ENGINE & BLAKE3-VERIFIED `.pcodec v1` FORMAT
+//    (Train learned MLP+FSQ weights on AMD RX 9060 XT -> Run natively in Blood!)
+// =========================================================================
+
+pub struct NeuralFsqCodec {
+    pub modality: u32      // 1 = Vision patch codec, 2 = Audio frame codec
+    pub in_dim: u64
+    pub hidden_dim: u64
+    pub levels: [u32; 4]
+    pub enc_w1: pulsenet.bitlinear.Int8Matrix
+    pub enc_b1: Vec<f32>
+    pub enc_w2: pulsenet.bitlinear.Int8Matrix
+    pub enc_b2: Vec<f32>
+    pub dec_w1: pulsenet.bitlinear.Int8Matrix
+    pub dec_b1: Vec<f32>
+    pub dec_w2: pulsenet.bitlinear.Int8Matrix
+    pub dec_b2: Vec<f32>
+}
+
+@overflow(wrap)
+priv fn make_seeded_i8(rows: u64, cols: u64, seed: u64) -> pulsenet.bitlinear.Int8Matrix {
+    let total = rows * cols
+    let raw: Vec<f32> = Vec.with_capacity(total)
+    let st = seed ^ 0x9E3779B97F4A7C15u64
+    let scale = 0.5f32 / (1.0f32 / pulsenet.bitlinear.safe_rsqrt(cols.to_f32() + 1.0f32))
+    for _ in 0..total {
+        st = st * 6364136223846793005u64 + 1442695040888963407u64
+        let u = (((st >> 33) % 2001u64).to_i64() - 1000).to_f32() * 0.001f32
+        raw.push(u * scale)
+    }
+    pulsenet.bitlinear.quantize_int8_per_row(raw, rows, cols)
+}
+
+priv fn make_zeros(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0.0f32) }
+    v
+}
+
+pub fn NeuralFsqCodec.new_seeded(modality: u32, in_dim: u64, hidden_dim: u64, seed: u64) -> NeuralFsqCodec {
+    NeuralFsqCodec {
+        modality,
+        in_dim,
+        hidden_dim,
+        levels: [8u32, 5u32, 5u32, 5u32],
+        enc_w1: make_seeded_i8(hidden_dim, in_dim, seed + 1),
+        enc_b1: make_zeros(hidden_dim),
+        enc_w2: make_seeded_i8(4, hidden_dim, seed + 2),
+        enc_b2: make_zeros(4),
+        dec_w1: make_seeded_i8(hidden_dim, 4, seed + 3),
+        dec_b1: make_zeros(hidden_dim),
+        dec_w2: make_seeded_i8(in_dim, hidden_dim, seed + 4),
+        dec_b2: make_zeros(in_dim),
+    }
+}
+
+/// Encode a single normalized patch/frame `x` (`[-1, 1]^{in_dim}`) into a discrete FSQ token via learned neural weights!
+pub fn NeuralFsqCodec.encode_patch(c: NeuralFsqCodec, x: [f32]) -> u32 {
+    let h1 = pulsenet.bitlinear.int8_matvec(c.enc_w1, x)
+    let act: Vec<f32> = Vec.with_capacity(c.hidden_dim)
+    for i in 0..c.hidden_dim {
+        let b = if i < c.enc_b1.len() { c.enc_b1[i] } else { 0.0f32 }
+        act.push(silu(h1[i] + b))
+    }
+    let z = pulsenet.bitlinear.int8_matvec(c.enc_w2, act)
+    let z0 = z[0] + c.enc_b2[0]
+    let z1 = z[1] + c.enc_b2[1]
+    let z2 = z[2] + c.enc_b2[2]
+    let z3 = z[3] + c.enc_b2[3]
+    let base = if c.modality == 2 { TOK_AUDIO_BASE } else { TOK_VISION_BASE }
+    base + fsq_encode_4d(z0, z1, z2, z3, c.levels)
+}
+
+/// Decode a discrete FSQ token back into a reconstructed `[-1, 1]^{in_dim}` patch/frame via learned neural weights!
+pub fn NeuralFsqCodec.decode_token(c: NeuralFsqCodec, tok: u32) -> Vec<f32> {
+    let base = if c.modality == 2 { TOK_AUDIO_BASE } else { TOK_VISION_BASE }
+    let code = if tok >= base { (tok - base) % 1000u32 } else { tok % 1000u32 }
+    let lat_arr = fsq_decode_4d(code, c.levels)
+    let lat: Vec<f32> = [lat_arr[0], lat_arr[1], lat_arr[2], lat_arr[3]]
+    let h1 = pulsenet.bitlinear.int8_matvec(c.dec_w1, lat)
+    let act: Vec<f32> = Vec.with_capacity(c.hidden_dim)
+    for i in 0..c.hidden_dim {
+        let b = if i < c.dec_b1.len() { c.dec_b1[i] } else { 0.0f32 }
+        act.push(silu(h1[i] + b))
+    }
+    let y = pulsenet.bitlinear.int8_matvec(c.dec_w2, act)
+    let out: Vec<f32> = Vec.with_capacity(c.in_dim)
+    for i in 0..c.in_dim {
+        let b = if i < c.dec_b2.len() { c.dec_b2[i] } else { 0.0f32 }
+        out.push(fast_tanh(y[i] + b))
+    }
+    out
+}
+
+/// Encode & reconstruct an entire grayscale image (`H x W`) using a learned `NeuralFsqCodec`, returning `(tokens, recon_pixels, mse_u8)`.
+pub fn eval_neural_image_codec(
+    codec: NeuralFsqCodec,
+    pixels: [u8],
+    width: u64,
+    height: u64,
+    patch_size: u64,
+) -> (Vec<u32>, Vec<u8>, f32) {
+    let p = std.num.max(2u64, patch_size)
+    let gx = width / p
+    let gy = height / p
+    let tokens: Vec<u32> = Vec.with_capacity(gx * gy)
+    let recon: Vec<u8> = Vec.with_capacity(width * height)
+    for _ in 0..(width * height) { recon.push(0u8) }
+
+    let sq_err: f32 = 0.0f32
+    let count: u64 = 0
+    for py in 0..gy {
+        for px in 0..gx {
+            let patch: Vec<f32> = Vec.with_capacity(p * p)
+            for dy in 0..p {
+                let y = py * p + dy
+                for dx in 0..p {
+                    let x = px * p + dx
+                    let idx = y * width + x
+                    let raw = if idx < pixels.len() { pixels[idx].to_f32() / 127.5f32 - 1.0f32 } else { 0.0f32 }
+                    patch.push(raw)
+                }
+            }
+            let tok = codec.encode_patch(patch)
+            tokens.push(tok)
+            let dec = codec.decode_token(tok)
+            let k: u64 = 0
+            for dy in 0..p {
+                let y = py * p + dy
+                for dx in 0..p {
+                    let x = px * p + dx
+                    let idx = y * width + x
+                    let dv = if k < dec.len() { dec[k] } else { 0.0f32 }
+                    k += 1
+                    let scaled = (dv + 1.0f32) * 127.5f32
+                    let cl = if scaled < 0.0f32 { 0.0f32 } else if scaled > 255.0f32 { 255.0f32 } else { scaled }
+                    let u = cl.to_u8()
+                    recon[idx] = u
+                    if idx < pixels.len() {
+                        let d = u.to_f32() - pixels[idx].to_f32()
+                        sq_err += d * d
+                        count += 1
+                    }
+                }
+            }
+        }
+    }
+    let mse = if count > 0 { sq_err / count.to_f32() } else { 0.0f32 }
+    (tokens, recon, mse)
+}
+
+priv fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(v.to_bits())
+}
+
+priv fn read_u32_le(v: [u8], pos: u64) -> u32 {
+    v[pos].to_u32()
+        | (v[pos + 1].to_u32() << 8)
+        | (v[pos + 2].to_u32() << 16)
+        | (v[pos + 3].to_u32() << 24)
+}
+
+priv fn read_f32_le(v: [u8], pos: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(v, pos))
+}
+
+priv fn write_i8mat(mut out: std.bytes.Bytes, m: pulsenet.bitlinear.Int8Matrix) {
+    out.push_u32_le(m.rows.to_u32())
+    out.push_u32_le(m.cols.to_u32())
+    for r in 0..m.rows { push_f32_le(mut out, m.row_scales[r]) }
+    for i in 0..m.weights.len() {
+        let wi = m.weights[i].to_i64()
+        let ub: u8 = if wi < 0 { (wi + 256).to_u8() } else { wi.to_u8() }
+        out.push_byte(ub)
+    }
+}
+
+priv fn read_i8mat(raw: [u8], mut pos: u64, limit: u64) -> pulsenet.bitlinear.Int8Matrix fails { PcodecError } {
+    if pos + 8 > limit { fail PcodecError.Truncated }
+    let rows = read_u32_le(raw, pos).to_u64()
+    let cols = read_u32_le(raw, pos + 4).to_u64()
+    pos += 8
+    if pos + rows * 4 + rows * cols > limit { fail PcodecError.Truncated }
+    let row_scales: Vec<f32> = Vec.with_capacity(rows)
+    for _ in 0..rows {
+        row_scales.push(read_f32_le(raw, pos))
+        pos += 4
+    }
+    let weights: Vec<i8> = Vec.with_capacity(rows * cols)
+    for _ in 0..(rows * cols) {
+        let b = raw[pos].to_i64()
+        let sv: i8 = if b >= 128 { (b - 256).to_i8() } else { b.to_i8() }
+        weights.push(sv)
+        pos += 1
+    }
+    pulsenet.bitlinear.Int8Matrix { rows, cols, row_scales, weights }
+}
+
+priv fn write_f32_vec(mut out: std.bytes.Bytes, v: [f32]) {
+    out.push_u32_le(v.len().to_u32())
+    for i in 0..v.len() { push_f32_le(mut out, v[i]) }
+}
+
+priv fn read_f32_vec(raw: [u8], mut pos: u64, limit: u64) -> Vec<f32> fails { PcodecError } {
+    if pos + 4 > limit { fail PcodecError.Truncated }
+    let n = read_u32_le(raw, pos).to_u64()
+    pos += 4
+    if pos + n * 4 > limit { fail PcodecError.Truncated }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(read_f32_le(raw, pos))
+        pos += 4
+    }
+    out
+}
+
+/// Serialize a `NeuralFsqCodec` into a BLAKE3-256 authenticated `.pcodec v1` binary blob!
+pub fn serialize_pcodec(codec: NeuralFsqCodec) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("PCODEC01")
+    out.push_u32_le(codec.modality)
+    out.push_u32_le(codec.in_dim.to_u32())
+    out.push_u32_le(codec.hidden_dim.to_u32())
+    for i in 0..4 { out.push_u32_le(codec.levels[i]) }
+    write_i8mat(mut out, codec.enc_w1)
+    write_f32_vec(mut out, codec.enc_b1)
+    write_i8mat(mut out, codec.enc_w2)
+    write_f32_vec(mut out, codec.enc_b2)
+    write_i8mat(mut out, codec.dec_w1)
+    write_f32_vec(mut out, codec.dec_b1)
+    write_i8mat(mut out, codec.dec_w2)
+    write_f32_vec(mut out, codec.dec_b2)
+    let digest = std.hash.blake3(out.view_of())
+    for i in 0..32 { out.push_byte(digest[i]) }
+    out
+}
+
+/// Verify BLAKE3-256 integrity and deserialize a `.pcodec v1` binary blob.
+pub fn deserialize_pcodec(raw: [u8]) -> NeuralFsqCodec fails { PcodecError } {
+    if raw.len() < 68 { fail PcodecError.Truncated }
+    if raw[0] != 'P' || raw[1] != 'C' || raw[2] != 'O' || raw[3] != 'D'
+        || raw[4] != 'E' || raw[5] != 'C' || raw[6] != '0' || raw[7] != '1' {
+        fail PcodecError.BadMagic
+    }
+    let payload_len = raw.len() - 32
+    let expected = std.hash.blake3(raw[0..payload_len])
+    for i in 0..32 {
+        if raw[payload_len + i] != expected[i] { fail PcodecError.ChecksumMismatch }
+    }
+    let modality = read_u32_le(raw, 8)
+    let in_dim = read_u32_le(raw, 12).to_u64()
+    let hidden_dim = read_u32_le(raw, 16).to_u64()
+    let levels: [u32; 4] = [
+        read_u32_le(raw, 20),
+        read_u32_le(raw, 24),
+        read_u32_le(raw, 28),
+        read_u32_le(raw, 32),
+    ]
+    let pos: u64 = 36
+    let enc_w1 = read_i8mat(raw, mut pos, payload_len)?
+    let enc_b1 = read_f32_vec(raw, mut pos, payload_len)?
+    let enc_w2 = read_i8mat(raw, mut pos, payload_len)?
+    let enc_b2 = read_f32_vec(raw, mut pos, payload_len)?
+    let dec_w1 = read_i8mat(raw, mut pos, payload_len)?
+    let dec_b1 = read_f32_vec(raw, mut pos, payload_len)?
+    let dec_w2 = read_i8mat(raw, mut pos, payload_len)?
+    let dec_b2 = read_f32_vec(raw, mut pos, payload_len)?
+    NeuralFsqCodec { modality, in_dim, hidden_dim, levels, enc_w1, enc_b1, enc_w2, enc_b2, dec_w1, dec_b1, dec_w2, dec_b2 }
+}
+
+pub fn save_pcodec_file(codec: NeuralFsqCodec, path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let blob = serialize_pcodec(codec)
+    let bv = blob.view_of()
+    let vec_bytes: Vec<u8> = Vec.with_capacity(bv.len())
+    for i in 0..bv.len() { vec_bytes.push(bv[i]) }
+    std.sys.Fs.write(path, vec_bytes)?
+    bv.len()
+}
+
+pub fn load_pcodec_file(path: str) -> NeuralFsqCodec needs { std.sys.Fs } fails { PcodecError } {
+    let raw_vec = std.sys.Fs.read(path) catch {
+        e => fail PcodecError.Io(e)
+    }
+    deserialize_pcodec(raw_vec)?
 }

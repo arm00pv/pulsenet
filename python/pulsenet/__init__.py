@@ -6,6 +6,7 @@ from .bridge import (
     blake3_256,
     encode_audio_fsq,
     encode_image_fsq,
+    encode_rgb_fsq,
     pack_trits,
     state_bytes,
     unpack_trits,
@@ -20,9 +21,10 @@ __all__ = [
     "blake3_256",
     "encode_audio_fsq",
     "encode_image_fsq",
+    "encode_rgb_fsq",
     "pack_trits",
     "state_bytes",
     "unpack_trits",
     "version_abi",
 ]
-__version__ = "0.4.0"
+__version__ = "0.5.0"
