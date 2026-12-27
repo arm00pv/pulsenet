@@ -25,8 +25,11 @@ PulseNet (**Bi-Pulse / Tri-LDS v3/v5**) is Pillar #5 of **[BloodStack v1.0.0](ht
 | `Pulse-Embed-v2` Dense (4-BEIR 5k-BPE, 0.5 epoch) | 21.82 MiB | 48.77 (`57.5%`) | 46.04 / 40.45 | 18.26 | 18.36 / 15.37 |
 | `Pulse-Embed-v2.1` Dense (Dual-GPU DDP, 2L, 2.1 ep) | 21.82 MiB | 54.22 (`62.5%`) | 54.45 / 52.25 | 22.72 | 22.88 / 20.96 |
 | `Pulse-Embed-v2.2` Dense (472M Multi-Teacher, 3L) | 23.08 MiB | 54.82 (`62.8%`) | 52.63 / 51.50 | 21.47 | 20.88 / 18.37 |
+| `Bi-Pulse-v3` Dense (Weight-Tied `--bidir`, 1.57 ep)* | 21.82 MiB | 48.97 (`57.3%`) | 47.32 / 46.08 | 21.09 (`9.1%`) | 21.18 / 19.32 |
 | **`Pulse-Embed-v2.3` Dense (EMA + 472M Multi-Teacher, 2L)** | **21.82 MiB** | **58.21 (`66.2%`)** | **57.06 / 55.32** *(96.2% of 137M 256D!)* | **23.50 (`10.6%`)** | **23.48 / 22.29** *(99.9% MRL!)* |
 | **Pure-Blood Hybrid (`VaultIR v0.5` + `Pulse-Embed-v2.3`)** | **21.82 MiB** | **58.39 (`71.9%`)** | **94.8% of 137M teacher!** | **29.73 (`13.8%`)** | **90.2% of 137M teacher!** |
+
+> *\*Controlled Ablation Note (`Bi-Pulse-v3` vs `Pulse-Embed-v2.3`):* Sharing a single 2-layer 1.58-bit ternary weight set across both forward and reversed token orders makes pooled embeddings order-reversal invariant (`"A inhibits B" == "B inhibits A"`), which hurts causal scientific claim matching on SciFact and reduces effective batch/epoch budget (`48.97` Dense / `57.91` Hybrid vs `v2.3`'s `58.21` Dense / `58.39` Hybrid). Therefore **`Pulse-Embed-v2.3`** remains the default production flagship, while **`Bi-Pulse-v3`** is shipped on `models-v2.1` as an optional `--bidir` checkpoint for order-invariant/symmetric matching.
 
 - **OpenAI Matryoshka (`dimensions`) Truncation + `VaultIR` `/api/embed` Alias (`src/server.blood`):** Request `"dimensions": 128 | 256 | 384 | 512 | 768` live over HTTP with automatic L2 re-normalization (verified by `20/20` Blood tests & live end-to-end `VaultIR --embed-dimensions 256` integration).
 
