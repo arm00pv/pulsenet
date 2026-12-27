@@ -10,10 +10,23 @@
 
 #include <math.h>
 #ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <pthread.h>
+#include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
+typedef int sock_t;
+#define SOCK_INVALID (-1)
+#define sock_close(s) close(s)
 #else
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+typedef SOCKET sock_t;
+#define SOCK_INVALID INVALID_SOCKET
+#define sock_close(s) closesocket(s)
 #endif
 #include <stdint.h>
 #include <stdio.h>
@@ -84,9 +97,9 @@ typedef struct {
 } BtokVocab;
 
 /* =========================================================================
- * Lightweight Persistent 4-Core Thread Pool (zero malloc per matvec!)
+ * Lightweight Persistent Multi-Core Thread Pool (POSIX + Win32 SRWLOCK!)
  * ========================================================================= */
-#define MAX_THREADS 4
+#define MAX_THREADS 8
 
 typedef struct {
     int kind; /* 1 = ternary, 2 = int8 */
@@ -102,11 +115,16 @@ static pthread_t g_workers[MAX_THREADS];
 static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv_start = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t g_cv_done = PTHREAD_COND_INITIALIZER;
+#else
+static HANDLE g_workers[MAX_THREADS];
+static SRWLOCK g_mtx = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_cv_start = CONDITION_VARIABLE_INIT;
+static CONDITION_VARIABLE g_cv_done = CONDITION_VARIABLE_INIT;
+#endif
 static MatvecJob g_job;
 static uint64_t g_gen = 0;
 static int g_active_workers = 0;
 static int g_stop = 0;
-#endif
 static int g_num_threads = 1;
 
 /* Fast 4-weight-per-byte LUT + unrolled addition/subtraction-only BitLinear inner loop */
@@ -333,10 +351,101 @@ static void int8_matvec(const Int8Matrix *m, const float *x, float *out) {
     pthread_mutex_unlock(&g_mtx);
 }
 #else
-static void pool_init(int nthreads) { (void)nthreads; g_num_threads = 1; }
-static void pool_shutdown(void) {}
-static void bitlinear_matvec(const TernaryMatrix *m, const float *x, float *out) { bitlinear_rows(m, x, out, 0, m->rows); }
-static void int8_matvec(const Int8Matrix *m, const float *x, float *out) { int8_rows(m, x, out, 0, m->rows); }
+static DWORD WINAPI win_worker_loop(LPVOID arg) {
+    int tid = (int)(intptr_t)arg;
+    uint64_t my_gen = 0;
+    for (;;) {
+        AcquireSRWLockExclusive(&g_mtx);
+        while (!g_stop && g_gen == my_gen) SleepConditionVariableSRW(&g_cv_start, &g_mtx, INFINITE, 0);
+        if (g_stop) {
+            ReleaseSRWLockExclusive(&g_mtx);
+            return 0;
+        }
+        my_gen = g_gen;
+        MatvecJob job = g_job;
+        int nt = g_num_threads;
+        ReleaseSRWLockExclusive(&g_mtx);
+
+        uint32_t r0 = (job.total_rows * (uint32_t)tid) / (uint32_t)nt;
+        uint32_t r1 = (job.total_rows * (uint32_t)(tid + 1)) / (uint32_t)nt;
+        if (job.kind == 1) bitlinear_rows(job.tm, job.x, job.out, r0, r1);
+        else int8_rows(job.im, job.x, job.out, r0, r1);
+
+        AcquireSRWLockExclusive(&g_mtx);
+        g_active_workers--;
+        if (g_active_workers == 0) WakeConditionVariable(&g_cv_done);
+        ReleaseSRWLockExclusive(&g_mtx);
+    }
+}
+
+static void pool_init(int nthreads) {
+    if (nthreads < 1) nthreads = 1;
+    if (nthreads > MAX_THREADS) nthreads = MAX_THREADS;
+    g_num_threads = nthreads;
+    for (int t = 1; t < g_num_threads; t++) {
+        g_workers[t] = CreateThread(NULL, 0, win_worker_loop, (LPVOID)(intptr_t)t, 0, NULL);
+    }
+}
+
+static void pool_shutdown(void) {
+    if (g_num_threads <= 1) return;
+    AcquireSRWLockExclusive(&g_mtx);
+    g_stop = 1;
+    WakeAllConditionVariable(&g_cv_start);
+    ReleaseSRWLockExclusive(&g_mtx);
+    for (int t = 1; t < g_num_threads; t++) {
+        WaitForSingleObject(g_workers[t], INFINITE);
+        CloseHandle(g_workers[t]);
+    }
+}
+
+static void bitlinear_matvec(const TernaryMatrix *m, const float *x, float *out) {
+    if (g_num_threads <= 1 || m->rows < 64) {
+        bitlinear_rows(m, x, out, 0, m->rows);
+        return;
+    }
+    AcquireSRWLockExclusive(&g_mtx);
+    g_job.kind = 1;
+    g_job.tm = m;
+    g_job.x = x;
+    g_job.out = out;
+    g_job.total_rows = m->rows;
+    g_active_workers = g_num_threads - 1;
+    g_gen++;
+    WakeAllConditionVariable(&g_cv_start);
+    ReleaseSRWLockExclusive(&g_mtx);
+
+    uint32_t r1 = m->rows / (uint32_t)g_num_threads;
+    bitlinear_rows(m, x, out, 0, r1);
+
+    AcquireSRWLockExclusive(&g_mtx);
+    while (g_active_workers > 0) SleepConditionVariableSRW(&g_cv_done, &g_mtx, INFINITE, 0);
+    ReleaseSRWLockExclusive(&g_mtx);
+}
+
+static void int8_matvec(const Int8Matrix *m, const float *x, float *out) {
+    if (g_num_threads <= 1 || m->rows < 64) {
+        int8_rows(m, x, out, 0, m->rows);
+        return;
+    }
+    AcquireSRWLockExclusive(&g_mtx);
+    g_job.kind = 2;
+    g_job.im = m;
+    g_job.x = x;
+    g_job.out = out;
+    g_job.total_rows = m->rows;
+    g_active_workers = g_num_threads - 1;
+    g_gen++;
+    WakeAllConditionVariable(&g_cv_start);
+    ReleaseSRWLockExclusive(&g_mtx);
+
+    uint32_t r1 = m->rows / (uint32_t)g_num_threads;
+    int8_rows(m, x, out, 0, r1);
+
+    AcquireSRWLockExclusive(&g_mtx);
+    while (g_active_workers > 0) SleepConditionVariableSRW(&g_cv_done, &g_mtx, INFINITE, 0);
+    ReleaseSRWLockExclusive(&g_mtx);
+}
 #endif
 
 /* =========================================================================
@@ -625,9 +734,198 @@ static size_t embed_text_vec(const PulseModel *m, const BtokVocab *btok, int has
     return n;
 }
 
+/* =========================================================================
+ * SIMD-Accelerated HTTP/1.1 Server (`--serve <port>`):
+ *   GET  /health
+ *   POST /v1/embeddings  (OpenAI-compatible + Matryoshka `dimensions`!)
+ *   POST /api/embed      (Ollama/VaultIR-compatible alias!)
+ * ========================================================================= */
+static int json_extract_str(const char *json, const char *key, char *out, size_t cap) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == ':' || *p == '\r' || *p == '\n') p++;
+    if (*p != '"') return 0;
+    p++;
+    size_t w = 0;
+    while (*p && *p != '"' && w + 1 < cap) {
+        if (*p == '\\' && p[1]) {
+            p++;
+            if (*p == 'n') out[w++] = '\n';
+            else if (*p == 'r') out[w++] = '\r';
+            else if (*p == 't') out[w++] = '\t';
+            else out[w++] = *p;
+            p++;
+        } else {
+            out[w++] = *p++;
+        }
+    }
+    out[w] = '\0';
+    return 1;
+}
+
+static uint32_t json_extract_u32(const char *json, const char *key, uint32_t def_val) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return def_val;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == ':' || *p == '\r' || *p == '\n') p++;
+    if (*p < '0' || *p > '9') return def_val;
+    return (uint32_t)strtoul(p, NULL, 10);
+}
+
+static void send_all(sock_t fd, const char *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        int n = send(fd, buf + sent, (int)(len - sent), 0);
+        if (n <= 0) break;
+        sent += (size_t)n;
+    }
+}
+
+static void send_http_json(sock_t fd, int code, const char *status, const char *body) {
+    size_t blen = strlen(body);
+    char hdr[384];
+    int hlen = snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+        "X-PulseNet-Backend: %s-%dT\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+        code, status, blen,
+        PULSENET_HAS_NEON ? "NEON" : (PULSENET_HAS_AVX2 ? "AVX2" : "SCALAR"), g_num_threads);
+    send_all(fd, hdr, (size_t)hlen);
+    send_all(fd, body, blen);
+}
+
+static int run_http_server(
+    const PulseModel *m,
+    const BtokVocab *btok,
+    int has_btok,
+    const char *model_path,
+    int port,
+    float *state,
+    size_t state_n,
+    float *scratch
+) {
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        fprintf(stderr, "WSAStartup failed\n");
+        return 3;
+    }
+#endif
+    sock_t srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv == SOCK_INVALID) {
+        fprintf(stderr, "socket() failed\n");
+        return 4;
+    }
+    int opt = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 16) != 0) {
+        fprintf(stderr, "bind/listen on 127.0.0.1:%d failed\n", port);
+        sock_close(srv);
+        return 5;
+    }
+    printf("PulseNet Edge SIMD Server (%s %dT) listening on http://127.0.0.1:%d\n",
+           PULSENET_HAS_NEON ? "NEON" : (PULSENET_HAS_AVX2 ? "AVX2" : "SCALAR"), g_num_threads, port);
+    printf("  Model: %s (vocab=%u, d=%u, L=%u, H=%u, O(1) state=%zu B)\n",
+           model_path, m->vocab_size, m->d_model, m->n_layers, m->n_heads, state_n * sizeof(float));
+    fflush(stdout);
+
+    const size_t REQ_CAP = 262144;
+    const size_t TXT_CAP = 65536;
+    const size_t RESP_CAP = 65536;
+    char *req = (char *)malloc(REQ_CAP);
+    char *txt = (char *)malloc(TXT_CAP);
+    char *resp = (char *)malloc(RESP_CAP);
+    float *vec = (float *)malloc((size_t)m->d_model * sizeof(float));
+
+    for (;;) {
+        sock_t cli = accept(srv, NULL, NULL);
+        if (cli == SOCK_INVALID) continue;
+        size_t total = 0;
+        size_t content_len = 0;
+        char *body_ptr = NULL;
+        while (total + 1 < REQ_CAP) {
+            int n = recv(cli, req + total, (int)(REQ_CAP - 1 - total), 0);
+            if (n <= 0) break;
+            total += (size_t)n;
+            req[total] = '\0';
+            if (!body_ptr) {
+                char *sep = strstr(req, "\r\n\r\n");
+                if (sep) {
+                    body_ptr = sep + 4;
+                    char *cl = strstr(req, "Content-Length:");
+                    if (!cl) cl = strstr(req, "content-length:");
+                    if (cl && cl < sep) content_len = (size_t)strtoul(cl + 15, NULL, 10);
+                }
+            }
+            if (body_ptr && (total - (size_t)(body_ptr - req)) >= content_len) break;
+        }
+        if (total == 0) {
+            sock_close(cli);
+            continue;
+        }
+        char method[16] = {0}, path[256] = {0};
+        sscanf(req, "%15s %255s", method, path);
+        if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
+            snprintf(
+                resp, RESP_CAP,
+                "{\"status\":\"ok\",\"engine\":\"pulsenet-edge\",\"arch\":\"Tri-LDS-v5-Hybrid-1.58bit\","
+                "\"version\":\"1.1.0\",\"backend\":\"%s-%dT\",\"vocab_size\":%u,\"d_model\":%u,"
+                "\"n_layers\":%u,\"n_heads\":%u,\"o1_state_bytes\":%zu,\"kv_cache_bytes\":0}",
+                PULSENET_HAS_NEON ? "NEON" : (PULSENET_HAS_AVX2 ? "AVX2" : "SCALAR"), g_num_threads,
+                m->vocab_size, m->d_model, m->n_layers, m->n_heads, state_n * sizeof(float));
+            send_http_json(cli, 200, "OK", resp);
+        } else if (strcmp(method, "POST") == 0 &&
+                   (strcmp(path, "/v1/embeddings") == 0 || strcmp(path, "/api/embed") == 0) &&
+                   body_ptr) {
+            if (!json_extract_str(body_ptr, "input", txt, TXT_CAP)) txt[0] = '\0';
+            uint32_t req_dim = json_extract_u32(body_ptr, "dimensions", 0);
+            uint32_t out_dim = (req_dim > 0 && req_dim < m->d_model) ? req_dim : m->d_model;
+            size_t ntok = embed_text_vec(m, btok, has_btok, txt, state, state_n, vec, scratch);
+            if (out_dim < m->d_model) {
+                float sq = 0.0f;
+                for (uint32_t i = 0; i < out_dim; i++) sq += vec[i] * vec[i];
+                if (sq > 1e-12f) {
+                    float inv = 1.0f / sqrtf(sq);
+                    for (uint32_t i = 0; i < out_dim; i++) vec[i] *= inv;
+                }
+            }
+            size_t pos = (size_t)snprintf(
+                resp, RESP_CAP,
+                "{\"object\":\"list\",\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[");
+            for (uint32_t i = 0; i < out_dim && pos + 32 < RESP_CAP; i++) {
+                pos += (size_t)snprintf(resp + pos, RESP_CAP - pos, "%s%.5f", i ? "," : "", vec[i]);
+            }
+            snprintf(
+                resp + pos, RESP_CAP - pos,
+                "]}],\"model\":\"pulse-embed-edge\",\"usage\":{\"prompt_tokens\":%zu,\"total_tokens\":%zu},\"dimensions\":%u}",
+                ntok, ntok, out_dim);
+            send_http_json(cli, 200, "OK", resp);
+        } else {
+            send_http_json(cli, 404, "Not Found", "{\"error\":\"Unknown endpoint\"}");
+        }
+        sock_close(cli);
+    }
+    free(vec);
+    free(resp);
+    free(txt);
+    free(req);
+    sock_close(srv);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
-        fprintf(stderr, "Usage: %s <model.pnet> <prompt> [max_tokens] [--btok vocab.btok] [--threads 4]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <model.pnet> <prompt> [max_tokens] [--btok vocab.btok] [--threads 4] [--serve PORT]\n", argv[0]);
         return 1;
     }
     PulseModel m;
@@ -640,6 +938,7 @@ int main(int argc, char **argv) {
     BtokVocab btok = {0};
     int has_btok = 0;
     int embed_mode = 0;
+    int serve_port = 0;
     const char *compare_txt = NULL;
     int nthreads = 4;
     for (int i = 2; i < argc; i++) {
@@ -648,6 +947,9 @@ int main(int argc, char **argv) {
             i++;
         } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
             nthreads = atoi(argv[i + 1]);
+            i++;
+        } else if (strcmp(argv[i], "--serve") == 0 && i + 1 < argc) {
+            serve_port = atoi(argv[i + 1]);
             i++;
         } else if (strcmp(argv[i], "--embed") == 0 && i + 1 < argc) {
             embed_mode = 1;
@@ -664,6 +966,15 @@ int main(int argc, char **argv) {
     float *state = (float *)calloc(state_n, sizeof(float));
     float *logits = (float *)malloc((size_t)m.vocab_size * sizeof(float));
     float *scratch = (float *)malloc((size_t)(12 * m.d_model + 2 * (m.d_ff > 0 ? m.d_ff : 1)) * sizeof(float));
+
+    if (serve_port > 0) {
+        int rc = run_http_server(&m, &btok, has_btok, argv[1], serve_port, state, state_n, scratch);
+        pool_shutdown();
+        free(state);
+        free(logits);
+        free(scratch);
+        return rc;
+    }
 
     if (embed_mode) {
         float *ea = (float *)malloc((size_t)m.d_model * sizeof(float));
