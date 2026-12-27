@@ -116,7 +116,7 @@ priv fn handle_health(srv: PulseServer) -> HttpResponse {
         .None => srv.qmodel.cfg.vocab_size
     }
     let out = std.bytes.Bytes.with_capacity(320)
-    out.push_str("{\"status\":\"ok\",\"engine\":\"pulsenet\",\"arch\":\"Tri-LDS-v5-Hybrid-1.58bit\",\"version\":\"1.1.0\",\"model\":")
+    out.push_str("{\"status\":\"ok\",\"engine\":\"pulsenet\",\"arch\":\"Tri-LDS-v5-Hybrid-1.58bit\",\"version\":\"1.2.0\",\"model\":")
     pulsenet.bitlinear.push_json_str(mut out, srv.model_label)
     out.push_str(",\"vocab_size\":")
     out.push_u64(v_sz)
@@ -138,7 +138,7 @@ priv fn handle_stats(srv: PulseServer) -> HttpResponse {
     let pnet_bytes = pulsenet.model.serialize_pnet(srv.qmodel).len()
     let st_bytes = pulsenet.model.PulseState.new(srv.model.cfg).state_bytes()
     let out = std.bytes.Bytes.with_capacity(420)
-    out.push_str("{\"engine\":\"pulsenet\",\"arch\":\"Tri-LDS v5 (5.5x Pure-Blood Kernel + OpenAI MRL /v1/embeddings + 8-Band Spectral FSQ + BloodTok BPE)\",\"version\":\"1.1.0\",\"vocab_size\":")
+    out.push_str("{\"engine\":\"pulsenet\",\"arch\":\"Tri-LDS v5 (5.5x Pure-Blood Kernel + OpenAI MRL /v1/embeddings + 8-Band Spectral FSQ + BloodTok BPE)\",\"version\":\"1.2.0\",\"vocab_size\":")
     out.push_u64(srv.model.cfg.vocab_size)
     out.push_str(",\"d_model\":")
     out.push_u64(srv.model.cfg.d_model)
@@ -550,7 +550,7 @@ priv fn write_http_response(fd: std.os.Fd, resp: HttpResponse, keep_alive: bool)
     out.push_str(resp.content_type)
     out.push_str("\r\nContent-Length: ")
     out.push_u64(resp.body.len())
-    out.push_str("\r\nX-PulseNet-Version: 1.1.0")
+    out.push_str("\r\nX-PulseNet-Version: 1.2.0")
     if keep_alive {
         out.push_str("\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
     } else {
@@ -575,7 +575,7 @@ pub fn serve_http(
     defer std.sys.Net.close_quiet(move listener)
 
     let st_bytes = srv.live_state.state_bytes()
-    std.sys.Stdio.write_out("PulseNet v1.1.0 (5.5x Pure-Blood Kernel) OpenAI Chat + MRL /v1/embeddings Server on http://127.0.0.1:${port}\n")?
+    std.sys.Stdio.write_out("PulseNet v1.2.0 (5.5x Pure-Blood Kernel) OpenAI Chat + MRL /v1/embeddings Server on http://127.0.0.1:${port}\n")?
     std.sys.Stdio.write_out("  Neural Lab UI : http://127.0.0.1:${port}/ui\n")?
     std.sys.Stdio.write_out("  Active Model  : ${srv.model_label} (vocab=${srv.qmodel.cfg.vocab_size}, d=${srv.qmodel.cfg.d_model}, L=${srv.qmodel.cfg.n_layers}, H=${srv.qmodel.cfg.n_heads}, O(1) state=${st_bytes}B)\n")?
 

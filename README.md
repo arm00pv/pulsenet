@@ -1,8 +1,13 @@
-# PulseNet (`v1.1.0`) — 5.5× Pure-Blood 1.58-bit Non-Transformer Specialist Family, BEIR MRL Embedder & ARM NEON / AVX2 Edge
+# PulseNet (`v1.2.0`) — 5.5× Pure-Blood 1.58-bit Non-Transformer Specialist Family, Dual-GPU BEIR MRL Embedder & AVX2/NEON `--serve` Edge
 
-**100% Native [Blood](https://blood-lang.org/) (`v0.0.24`)** • **`5.5×` Pure-Blood BitLinear Kernel** • **OpenAI `/v1/chat/completions` + MRL `/v1/embeddings`** • **`10–21 ms` AVX2 / `58–180 ms` Pi 4 NEON** • **Zero `std.Unsafe`** • **Formally Verified (`pkg/verify`, 1,400 trials)**
+**100% Native [Blood](https://blood-lang.org/) (`v0.0.24`)** • **`5.5×` Pure-Blood Kernel** • **OpenAI `/v1/chat/completions` + MRL `/v1/embeddings`** • **`35–63 ms` AVX2 4T / `181 ms` Pi 4 NEON `--serve`** • **Zero `std.Unsafe`** • **Formally Verified (`pkg/verify`, 1,400 trials)**
 
 PulseNet (**Tri-LDS v3/v5**) is Pillar #5 of the native Blood AI stack alongside **[ZapD](https://github.com/arm00pv/zapd)**, **[VaultIR](https://github.com/arm00pv/vaultir)**, **[CageMCP](https://github.com/arm00pv/cagemcp)**, and **[BloodTok](https://github.com/arm00pv/bloodtok)**.
+
+## What's New in `v1.2.0` (Dual-GPU DDP `Pulse-Embed-v2.1` + Win32/NEON HTTP `--serve` + Pre-Trained `.pnet` Release Weights)
+- **Dual-GPU ROCm DDP `Pulse-Embed-v2.1` (`21.82 MiB` — Beats Okapi BM25 *Standalone*, `90.7%` of `137M` `nomic-embed-text` Hybrid!):** Trained across dual AMD RX 9060 XTs with flat-packed `gloo` AllReduce & cross-GPU `all_gather` (`96` candidates/step, `2.1` epochs over 4 BEIR domains, `python/train_pulse_embed_v2_ddp.py`). `256-D` MRL hits **`54.45`** on Official BEIR SciFact (beating `50.15` BM25 standalone — even `128-D` hits `52.25`!), and **Pure-Blood Hybrid (`VaultIR v0.4` + `Pulse-Embed-v2.1`)** hits **`55.88` (`R@10=72.2%`)** on SciFact and **`28.27`** on NFCorpus!
+- **Multi-Threaded Win32 AVX2 & ARM64 NEON HTTP `--serve` Accelerator (`c_integration/pulsenet_edge_runner.c`):** Native Win32 `SRWLOCK` + `CreateThread` 8-core thread pool & Winsock2/POSIX HTTP/1.1 server (`--serve 8797 --threads 4`) serving OpenAI MRL `/v1/embeddings` & `/api/embed` in **`35–63 ms/embed`** (`9.5×` faster than scalar Blood, 7-decimal bit-exact parity!).
+- **Downloadable BLAKE3-Verified Pre-Trained Weights on GitHub Releases (`models-v2.1`):** Pull `pulse_embed_v2_1_beir_768d.pnet`, `pulse_embed_v2_8k.btok`, `pulse_code_25M_v2.pnet`, and `pulse_code_2k.btok` in 3 seconds via `bloodstack pull-models`!
 
 ## What's New in `v1.1.0` (`5.5×` Pure-Blood Kernel + Official BEIR v1.1 + Pure-Blood Hybrid Graph-RAG)
 - **`5.47×` Pure-Blood BitLinear & Int8 Kernel Speedup (`src/bitlinear.blood`, `src/ffi.blood` — Zero C, Zero `std.Unsafe`):** Replaced per-column division/modulo/bounds-checks with 4×-unrolled byte-aligned 4-trit decoding and zero-byte skipping. Pure native Blood CLI `embed+compare` dropped from `1,544 ms → 316 ms` (`4.89×`) on `Pulse-Embed-4M` and **`8,698 ms → 1,591 ms` (`5.47×`)** on `Pulse-Embed-14M-768D`, running live HTTP `/v1/embeddings` in **`271 ms`** with only **`5.8 MiB` RAM**!
