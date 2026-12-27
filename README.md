@@ -12,8 +12,9 @@ PulseNet (**Tri-LDS v3/v5**) is Pillar #5 of the native Blood AI stack alongside
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | **`nomic-embed-text` (Teacher, 137M Transformer)** | 274.0 MiB | 61.61 (`76.3%`) | 59.29 / — | 32.97 | 31.65 / — |
 | `Pulse-Embed-v1.0` Dense (360 steps, no hard negs) | 18.13 MiB | 37.92 (`46.3%`) | 30.73 / 26.20 | 17.25 | 16.30 / 15.24 |
-| **`Pulse-Embed-v1.1` Dense (750 steps + Top-8 HN)** | **18.13 MiB** | **46.76 (`55.3%`)** | **43.82 / 39.26** | **19.74** | **19.42 / 18.00** |
-| **Pure-Blood Hybrid (`VaultIR` BM25 + `Pulse-Embed-v1.1` RRF)** | **18.13 MiB** | **51.96 (`68.9%`)** | *84.3% of 137M teacher!* | **27.26** | *82.7% of 137M teacher!* |
+| `Pulse-Embed-v1.1` Dense (750 steps + Top-8 HN) | 18.13 MiB | 46.76 (`55.3%`) | 43.82 / 39.26 | 19.74 | 19.42 / 18.00 |
+| **`Pulse-Embed-v2` Dense (4-BEIR 5k-BPE, 0.5 epoch)** | **21.82 MiB** | **48.77 (`57.5%`)** | **46.04 / 40.45** | **18.26** | **18.36 / 15.37** |
+| **Pure-Blood Hybrid (`VaultIR v0.4` + `Pulse-Embed-v2`)** | **21.82 MiB** | **54.15 (`67.0%`)** | *87.9% of 137M teacher!* | **27.26** *(v1.1)* | *82.7% of 137M teacher!* |
 
 - **OpenAI Matryoshka (`dimensions`) Truncation + `VaultIR` `/api/embed` Alias (`src/server.blood`):** Request `"dimensions": 128 | 256 | 384 | 512 | 768` live over HTTP with automatic L2 re-normalization (verified by `20/20` Blood tests & live end-to-end `VaultIR --embed-dimensions 256` integration).
 
