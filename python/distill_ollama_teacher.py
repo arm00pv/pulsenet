@@ -54,6 +54,7 @@ def query_ollama(url: str, model: str, prompt: str, num_predict: int, keep_alive
             "model": model,
             "prompt": prompt,
             "stream": False,
+            "think": False,
             "keep_alive": keep_alive,
             "options": {"temperature": 0.4, "num_predict": num_predict},
         }
@@ -66,7 +67,10 @@ def query_ollama(url: str, model: str, prompt: str, num_predict: int, keep_alive
     )
     with urllib.request.urlopen(req, timeout=300) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-    return str(data.get("response", "")).strip()
+    ans = str(data.get("response", "")).strip()
+    if not ans:
+        ans = str(data.get("thinking", "")).strip()
+    return ans
 
 
 def run_teacher_phase(url: str, teacher: str, out_jsonl: Path, max_prompts: int, num_predict: int) -> str:

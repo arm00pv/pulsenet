@@ -50,11 +50,11 @@ def chunkwise_gated_delta_scan(
     Tp = k.shape[1]
     NC = Tp // chunk_size
     # Shape: [B, H, NC, C, HD]
-    kc = k.view(B, NC, chunk_size, H, HD).permute(0, 3, 1, 2, 4)
-    vc = v.view(B, NC, chunk_size, H, HD).permute(0, 3, 1, 2, 4)
-    qc = q.view(B, NC, chunk_size, H, HD).permute(0, 3, 1, 2, 4)
-    ac = alpha.view(B, NC, chunk_size, H).permute(0, 3, 1, 2).clamp(1e-4, 0.9999)
-    bc = beta.view(B, NC, chunk_size, H).permute(0, 3, 1, 2)
+    kc = k.view(B, NC, chunk_size, H, HD).permute(0, 3, 1, 2, 4).contiguous()
+    vc = v.view(B, NC, chunk_size, H, HD).permute(0, 3, 1, 2, 4).contiguous()
+    qc = q.view(B, NC, chunk_size, H, HD).permute(0, 3, 1, 2, 4).contiguous()
+    ac = alpha.view(B, NC, chunk_size, H).permute(0, 3, 1, 2).contiguous().clamp(1e-4, 0.9999)
+    bc = beta.view(B, NC, chunk_size, H).permute(0, 3, 1, 2).contiguous()
 
     # Log-cumulative decay inside each chunk: g[i] = sum_{j<=i} log(alpha_j)
     log_a = torch.log(ac)
@@ -241,25 +241,26 @@ def main() -> None:
 
     rng = torch.Generator().manual_seed(2026)
     model = HybridPulseNetv5(vocab=VOCAB, d_model=256, n_heads=4, d_ff=512).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=0.01)
+    opt = torch.optim.AdamW(model.parameters(), lr=1.2e-3, weight_decay=0.01)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=1000, eta_min=1e-4)
     n_params = sum(p.numel() for p in model.parameters())
     print(f"\n[Hybrid PulseNet v5 (2x Tri-LDS + 1x SWA-128)] params={n_params:,} | 1.58-bit FFN/V + int8 Q/K | O(1) RAM!", flush=True)
 
     t0 = time.time()
-    for step in range(1, 801):
+    for step in range(1, 1001):
         nf = int(torch.randint(2, 17, (1,), generator=rng).item())
         ow = (step % 3) == 0
         x, y = make_batch(64, nf, ow, rng, device)
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            logits = model(x)[:, -1, :]
-            loss = F.cross_entropy(logits, y)
+        logits = model(x)[:, -1, :]
+        loss = F.cross_entropy(logits, y)
         opt.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
-        if step in (1, 200, 400, 600, 800):
+        sched.step()
+        if step in (1, 250, 500, 750, 1000):
             acc = (logits.argmax(dim=-1) == y).float().mean().item() * 100.0
-            print(f"  hybrid step {step:3d}/800 | loss={loss.item():.4f} | batch_acc={acc:.1f}% | {time.time()-t0:.1f}s", flush=True)
+            print(f"  hybrid step {step:4d}/1000 | loss={loss.item():.4f} | batch_acc={acc:.1f}% | {time.time()-t0:.1f}s", flush=True)
 
     model.eval()
     eval_rng = torch.Generator().manual_seed(9999)
