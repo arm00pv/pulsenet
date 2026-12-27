@@ -15,6 +15,7 @@ pub struct PulseServer {
     pub live_state: pulsenet.model.PulseState
     pub vocab: Option<pulsenet.btok.BpeVocab>
     pub model_label: str
+    pub bidir_embed: bool
     pub train_steps_total: u64
     pub tokens_generated_total: u64
     pub last_loss: f32
@@ -29,6 +30,7 @@ pub fn PulseServer.new(cfg: pulsenet.model.PulseConfig) -> PulseServer {
         live_state: pulsenet.model.PulseState.new(cfg)
         vocab: .None
         model_label: "in-memory"
+        bidir_embed: false
         train_steps_total: 0
         tokens_generated_total: 0
         last_loss: 5.54f32
@@ -50,6 +52,7 @@ pub fn PulseServer.from_pnet(
         live_state: st
         vocab: move vocab
         model_label: label.clone()
+        bidir_embed: false
         train_steps_total: 0
         tokens_generated_total: 0
         last_loss: 0.0f32
@@ -116,7 +119,7 @@ priv fn handle_health(srv: PulseServer) -> HttpResponse {
         .None => srv.qmodel.cfg.vocab_size
     }
     let out = std.bytes.Bytes.with_capacity(320)
-    out.push_str("{\"status\":\"ok\",\"engine\":\"pulsenet\",\"arch\":\"Tri-LDS-v5-Hybrid-1.58bit\",\"version\":\"1.2.1\",\"model\":")
+    out.push_str("{\"status\":\"ok\",\"engine\":\"pulsenet\",\"arch\":\"Bi-Pulse-Tri-LDS-v5-Hybrid-1.58bit\",\"version\":\"1.3.0\",\"model\":")
     pulsenet.bitlinear.push_json_str(mut out, srv.model_label)
     out.push_str(",\"vocab_size\":")
     out.push_u64(v_sz)
@@ -138,7 +141,7 @@ priv fn handle_stats(srv: PulseServer) -> HttpResponse {
     let pnet_bytes = pulsenet.model.serialize_pnet(srv.qmodel).len()
     let st_bytes = pulsenet.model.PulseState.new(srv.model.cfg).state_bytes()
     let out = std.bytes.Bytes.with_capacity(420)
-    out.push_str("{\"engine\":\"pulsenet\",\"arch\":\"Tri-LDS v5 (5.5x Pure-Blood Kernel + OpenAI MRL /v1/embeddings + 8-Band Spectral FSQ + BloodTok BPE)\",\"version\":\"1.2.0\",\"vocab_size\":")
+    out.push_str("{\"engine\":\"pulsenet\",\"arch\":\"Bi-Pulse Tri-LDS v5 (5.5x Pure-Blood + Bidirectional Dual-Pass MRL /v1/embeddings)\",\"version\":\"1.3.0\",\"vocab_size\":")
     out.push_u64(srv.model.cfg.vocab_size)
     out.push_str(",\"d_model\":")
     out.push_u64(srv.model.cfg.d_model)
@@ -408,19 +411,24 @@ priv fn handle_openai_chat(mut srv: PulseServer, body: str) -> HttpResponse {
 /// and zero KV cache — drop-in neural embedding server for `VaultIR`, Graph-RAG & Long-Term Memory!
 priv fn handle_openai_embeddings(srv: PulseServer, body: str) -> HttpResponse {
     let cur = std.json.Cursor.new(body)
-    let parsed: Option<(str, str, u64)> = try {
+    let parsed: Option<(str, str, u64, bool)> = try {
         let inp_txt = cur.str_or("input", "")?
         let model_req = cur.str_or("model", srv.model_label)?
         let req_dim = cur.u64_or("dimensions", 0)?
-        Option<(str, str, u64)>.Some((inp_txt, model_req, req_dim))
+        let req_bidir = cur.bool_or("bidirectional", srv.bidir_embed)?
+        Option<(str, str, u64, bool)>.Some((inp_txt, model_req, req_dim, req_bidir))
     } catch {
-        std.json.Bad { .. } => Option<(str, str, u64)>.None
+        std.json.Bad { .. } => Option<(str, str, u64, bool)>.None
     }
     let Some(inp) = parsed else {
         return json_err(400, "Invalid embeddings JSON: expected {\"input\":\"...\",\"model\":\"pulse-embed\"}")
     }
     let pids = encode_text(srv, inp.0)
-    let full_vec = pulsenet.model.embed_tokens_ternary(srv.qmodel, pids)
+    let full_vec = if inp.3 {
+        pulsenet.model.embed_tokens_bidirectional_ternary(srv.qmodel, pids)
+    } else {
+        pulsenet.model.embed_tokens_ternary(srv.qmodel, pids)
+    }
     // Matryoshka dynamic truncation + L2 re-normalization when `"dimensions": D` is requested
     let out_dim = if inp.2 > 0 && inp.2 < full_vec.len() { inp.2 } else { full_vec.len() }
     let vec: Vec<f32> = Vec.with_capacity(out_dim)
@@ -550,7 +558,7 @@ priv fn write_http_response(fd: std.os.Fd, resp: HttpResponse, keep_alive: bool)
     out.push_str(resp.content_type)
     out.push_str("\r\nContent-Length: ")
     out.push_u64(resp.body.len())
-    out.push_str("\r\nX-PulseNet-Version: 1.2.1")
+    out.push_str("\r\nX-PulseNet-Version: 1.3.0")
     if keep_alive {
         out.push_str("\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
     } else {
@@ -575,7 +583,7 @@ pub fn serve_http(
     defer std.sys.Net.close_quiet(move listener)
 
     let st_bytes = srv.live_state.state_bytes()
-    std.sys.Stdio.write_out("PulseNet v1.2.0 (5.5x Pure-Blood Kernel) OpenAI Chat + MRL /v1/embeddings Server on http://127.0.0.1:${port}\n")?
+    std.sys.Stdio.write_out("PulseNet v1.3.0 (Bi-Pulse Bidirectional + 5.5x Pure-Blood Kernel) OpenAI Chat + MRL /v1/embeddings Server on http://127.0.0.1:${port}\n")?
     std.sys.Stdio.write_out("  Neural Lab UI : http://127.0.0.1:${port}/ui\n")?
     std.sys.Stdio.write_out("  Active Model  : ${srv.model_label} (vocab=${srv.qmodel.cfg.vocab_size}, d=${srv.qmodel.cfg.d_model}, L=${srv.qmodel.cfg.n_layers}, H=${srv.qmodel.cfg.n_heads}, O(1) state=${st_bytes}B)\n")?
 

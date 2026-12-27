@@ -449,6 +449,50 @@ pub fn embed_tokens_ternary(qm: TernaryPulseModel, tokens: [u32]) -> Vec<f32> {
     acc
 }
 
+/// Bidirectional Dual-Pass (`Bi-Pulse`) 1.58-bit semantic embedding (O(1) RAM, 0 KV cache, 0 extra weights!).
+/// Runs the exact same Tri-LDS weights forward (`0..n-1`) AND backward (`n-1..0`), mean-pools both passes,
+/// and L2-normalizes once — eliminating the left-to-right causal blind spot for retrieval!
+pub fn embed_tokens_bidirectional_ternary(qm: TernaryPulseModel, tokens: [u32]) -> Vec<f32> {
+    let d = qm.cfg.d_model
+    let acc = make_zeros(d)
+    let n = tokens.len()
+    if n == 0 {
+        return acc
+    }
+    // Pass 1: Forward (left -> right)
+    let st_fwd = PulseState.new(qm.cfg)
+    for t in 0..n {
+        let h_norm = forward_step_ternary_hidden(qm, mut st_fwd, tokens[t])
+        for j in 0..d {
+            acc[j] = acc[j] + h_norm[j]
+        }
+    }
+    // Pass 2: Backward (right -> left) reusing the exact same 1.58-bit weights!
+    let st_bwd = PulseState.new(qm.cfg)
+    for t in 0..n {
+        let rev_tok = tokens[n - 1 - t]
+        let h_norm = forward_step_ternary_hidden(qm, mut st_bwd, rev_tok)
+        for j in 0..d {
+            acc[j] = acc[j] + h_norm[j]
+        }
+    }
+    let inv_2n = 1.0f32 / (n * 2).to_f32()
+    let sq: f32 = 0.0f32
+    for j in 0..d {
+        let val = acc[j] * inv_2n
+        acc[j] = val
+        sq += val * val
+    }
+    if sq <= 1e-12f32 {
+        return acc
+    }
+    let inv_norm = pulsenet.bitlinear.safe_rsqrt(sq)
+    for j in 0..d {
+        acc[j] = acc[j] * inv_norm
+    }
+    acc
+}
+
 /// Compute cosine similarity in `[-1.0, 1.0]` between two embedding vectors `a` and `b`.
 pub fn cosine_similarity(a: [f32], b: [f32]) -> f32 {
     let n = std.num.min(a.len(), b.len())

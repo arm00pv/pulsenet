@@ -707,7 +707,7 @@ static uint32_t forward_step(const PulseModel *m, float *state, uint32_t tok, fl
 
 static size_t embed_text_vec(const PulseModel *m, const BtokVocab *btok, int has_btok,
                              const char *text, float *state, size_t state_n,
-                             float *out_vec, float *scratch) {
+                             float *out_vec, float *scratch, int bidir) {
     memset(state, 0, state_n * sizeof(float));
     memset(out_vec, 0, m->d_model * sizeof(float));
     size_t plen = strlen(text);
@@ -720,10 +720,17 @@ static size_t embed_text_vec(const PulseModel *m, const BtokVocab *btok, int has
         forward_step_hidden(m, state, pids[i], hnorm, scratch);
         for (uint32_t j = 0; j < m->d_model; j++) out_vec[j] += hnorm[j];
     }
+    if (bidir && n > 0) {
+        memset(state, 0, state_n * sizeof(float));
+        for (size_t i = 0; i < n; i++) {
+            forward_step_hidden(m, state, pids[n - 1 - i], hnorm, scratch);
+            for (uint32_t j = 0; j < m->d_model; j++) out_vec[j] += hnorm[j];
+        }
+    }
     free(hnorm);
     free(pids);
     if (n > 0) {
-        float inv_n = 1.0f / (float)n;
+        float inv_n = 1.0f / (float)(bidir ? (2 * n) : n);
         float sq = 0.0f;
         for (uint32_t j = 0; j < m->d_model; j++) { out_vec[j] *= inv_n; sq += out_vec[j] * out_vec[j]; }
         if (sq > 1e-12f) {
@@ -805,6 +812,7 @@ static int run_http_server(
     int has_btok,
     const char *model_path,
     int port,
+    int bidir,
     float *state,
     size_t state_n,
     float *scratch
@@ -890,7 +898,8 @@ static int run_http_server(
             if (!json_extract_str(body_ptr, "input", txt, TXT_CAP)) txt[0] = '\0';
             uint32_t req_dim = json_extract_u32(body_ptr, "dimensions", 0);
             uint32_t out_dim = (req_dim > 0 && req_dim < m->d_model) ? req_dim : m->d_model;
-            size_t ntok = embed_text_vec(m, btok, has_btok, txt, state, state_n, vec, scratch);
+            int req_bidir = bidir || (strstr(body_ptr, "\"bidirectional\":true") != NULL) || (strstr(body_ptr, "\"bidirectional\": true") != NULL);
+            size_t ntok = embed_text_vec(m, btok, has_btok, txt, state, state_n, vec, scratch, req_bidir);
             if (out_dim < m->d_model) {
                 float sq = 0.0f;
                 for (uint32_t i = 0; i < out_dim; i++) sq += vec[i] * vec[i];
@@ -939,6 +948,7 @@ int main(int argc, char **argv) {
     int has_btok = 0;
     int embed_mode = 0;
     int serve_port = 0;
+    int bidir_mode = 0;
     const char *compare_txt = NULL;
     int nthreads = 4;
     for (int i = 2; i < argc; i++) {
@@ -951,6 +961,8 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--serve") == 0 && i + 1 < argc) {
             serve_port = atoi(argv[i + 1]);
             i++;
+        } else if (strcmp(argv[i], "--bidir") == 0) {
+            bidir_mode = 1;
         } else if (strcmp(argv[i], "--embed") == 0 && i + 1 < argc) {
             embed_mode = 1;
             prompt = argv[i + 1];
@@ -968,7 +980,7 @@ int main(int argc, char **argv) {
     float *scratch = (float *)malloc((size_t)(12 * m.d_model + 2 * (m.d_ff > 0 ? m.d_ff : 1)) * sizeof(float));
 
     if (serve_port > 0) {
-        int rc = run_http_server(&m, &btok, has_btok, argv[1], serve_port, state, state_n, scratch);
+        int rc = run_http_server(&m, &btok, has_btok, argv[1], serve_port, bidir_mode, state, state_n, scratch);
         pool_shutdown();
         free(state);
         free(logits);
@@ -979,11 +991,11 @@ int main(int argc, char **argv) {
     if (embed_mode) {
         float *ea = (float *)malloc((size_t)m.d_model * sizeof(float));
         double t0 = now_ms();
-        size_t n_a = embed_text_vec(&m, &btok, has_btok, prompt, state, state_n, ea, scratch);
+        size_t n_a = embed_text_vec(&m, &btok, has_btok, prompt, state, state_n, ea, scratch, bidir_mode);
         double ms = now_ms() - t0;
         if (compare_txt) {
             float *eb = (float *)malloc((size_t)m.d_model * sizeof(float));
-            size_t n_b = embed_text_vec(&m, &btok, has_btok, compare_txt, state, state_n, eb, scratch);
+            size_t n_b = embed_text_vec(&m, &btok, has_btok, compare_txt, state, state_n, eb, scratch, bidir_mode);
             float dot = 0.0f;
             for (uint32_t j = 0; j < m.d_model; j++) dot += ea[j] * eb[j];
             printf("PulseNet Edge Embed (d=%u, %zu+%zu toks) | cosine_similarity = %.7f | %.2f ms/embed (%s %dT)\n",

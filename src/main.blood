@@ -19,7 +19,7 @@ priv fn has_flag(args: [str], flag: str) -> bool {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    print_line("PulseNet v1.2.0 — 5.5x Pure-Blood 1.58-bit Hybrid Liquid-Delta AI, Dual-GPU BEIR MRL Embeddings & SIMD --serve Edge (Native Blood)")?
+    print_line("PulseNet v1.3.0 — Bi-Pulse Bidirectional 1.58-bit Liquid-Delta AI, Dual-GPU BEIR MRL & SIMD --serve Edge (Native Blood)")?
     print_line("")?
     print_line("Usage: pulsenet <command> [options]")?
     print_line("")?
@@ -217,12 +217,13 @@ pub fn main() -> u8 {
                 print_usage()?
             } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
                 let abi = pulsenet.ffi.pulsenet_version_abi()
-                print_line("pulsenet 1.2.1 (abi=${abi}, 5.5x Pure-Blood BitLinear + OpenAI MRL /v1/embeddings + Dual-GPU BEIR + Bundled SIMD Edge)")?
+                print_line("pulsenet 1.3.0 (abi=${abi}, Bi-Pulse Bidirectional + 5.5x Pure-Blood BitLinear + OpenAI MRL + Bundled SIMD Edge)")?
             } else if cmd == "embed" {
                 let model_path = "model.pnet"
                 let tok_path = ""
                 let text_a = "PulseNet"
                 let text_b = ""
+                let bidir = false
                 let i: u64 = 1
                 while i < args.len() {
                     if args[i] == "--model" && i + 1 < args.len() {
@@ -237,6 +238,9 @@ pub fn main() -> u8 {
                     } else if args[i] == "--compare" && i + 1 < args.len() {
                         text_b = args[i + 1].clone()
                         i += 2
+                    } else if args[i] == "--bidir" {
+                        bidir = true
+                        i += 1
                     } else {
                         i += 1
                     }
@@ -252,13 +256,21 @@ pub fn main() -> u8 {
                             .Some(v) => pulsenet.btok.encode_bpe(v, text_a)
                             .None => pulsenet.model.bytes_to_ids(text_a)
                         }
-                        let ea = pulsenet.model.embed_tokens_ternary(qm, ids_a)
+                        let ea = if bidir {
+                            pulsenet.model.embed_tokens_bidirectional_ternary(qm, ids_a)
+                        } else {
+                            pulsenet.model.embed_tokens_ternary(qm, ids_a)
+                        }
                         if !text_b.is_empty() {
                             let ids_b = match vocab_opt {
                                 .Some(v) => pulsenet.btok.encode_bpe(v, text_b)
                                 .None => pulsenet.model.bytes_to_ids(text_b)
                             }
-                            let eb = pulsenet.model.embed_tokens_ternary(qm, ids_b)
+                            let eb = if bidir {
+                                pulsenet.model.embed_tokens_bidirectional_ternary(qm, ids_b)
+                            } else {
+                                pulsenet.model.embed_tokens_ternary(qm, ids_b)
+                            }
                             let sim = pulsenet.model.cosine_similarity(ea, eb)
                             print_line("PulseNet Embed (d=${ea.len()}) | cosine_similarity = ${sim}")?
                         } else {
@@ -403,6 +415,7 @@ pub fn main() -> u8 {
                 let n_heads: u64 = 4
                 let model_path = ""
                 let tok_path = ""
+                let bidir_srv = false
                 let i: u64 = 1
                 while i < args.len() {
                     if args[i] == "--port" && i + 1 < args.len() {
@@ -423,6 +436,9 @@ pub fn main() -> u8 {
                     } else if args[i] == "--heads" && i + 1 < args.len() {
                         n_heads = std.num.max(1u64, std.num.parse_u64(args[i + 1]) ?? 4)
                         i += 2
+                    } else if args[i] == "--bidir" {
+                        bidir_srv = true
+                        i += 1
                     } else {
                         i += 1
                     }
@@ -436,6 +452,7 @@ pub fn main() -> u8 {
                     match try pulsenet.model.load_pnet_file(model_path) {
                         .Ok(qm) => {
                             let srv = pulsenet.server.PulseServer.from_pnet(move qm, move vocab_opt, model_path)
+                            srv.bidir_embed = bidir_srv
                             pulsenet.server.serve_http(mut srv, port)?
                         }
                         .Err(_) => {

@@ -10,7 +10,7 @@ import pulsenet
 
 
 def main() -> None:
-    assert pulsenet.version_abi() == 1200
+    assert pulsenet.version_abi() == 1300
     assert pulsenet.state_bytes(2, 32, 4) == 2048
     trits = [1, -1, 0, 1, -1, 1, 0, -1]
     packed = pulsenet.pack_trits(trits)
@@ -36,7 +36,7 @@ def main() -> None:
     spec_toks = pulsenet.encode_audio_spectral_fsq(pcm, 320)
     assert len(spec_toks) == 10 and all(1256 <= t < 2256 for t in spec_toks)
 
-    print("OK: PulseNet v1.2.0 5.5x BitLinear + BLAKE3 + RGB/Vision/Audio + 8-Band Goertzel Spectral FSQ SDK verified!")
+    print("OK: PulseNet v1.3.0 Bi-Pulse + 5.5x BitLinear + BLAKE3 + RGB/Vision/Audio + 8-Band Spectral FSQ SDK verified!")
 
 
 if __name__ == "__main__":

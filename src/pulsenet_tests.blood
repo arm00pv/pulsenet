@@ -93,7 +93,7 @@ test "server: Neural Lab HTTP endpoints (/health, /stats, /v1/train, /v1/generat
 }
 
 test "ffi: zero-Unsafe C-ABI exports match BitLinear ternary ops and BLAKE3 signing" {
-    assert pulsenet.ffi.pulsenet_version_abi() == 1200
+    assert pulsenet.ffi.pulsenet_version_abi() == 1300
     assert pulsenet.ffi.pulsenet_state_bytes(2, 32, 4) == 2048
     let trits: Vec<i8> = [1i8, -1i8, 0i8, 1i8]
     let packed: Vec<u8> = [0u8, 0u8]
@@ -438,4 +438,28 @@ test "server: OpenAI MRL dynamic dimensions truncation & /api/embed alias" {
     let r_alias = pulsenet.server.handle_request(mut srv, "POST", "/api/embed", "{\"input\":\"pulsenet mrl test\",\"dimensions\":4}")
     assert r_alias.status == 200
     assert r_alias.body.contains("\"dimensions\":4")
+}
+
+test "verify: property proof that Bi-Pulse bidirectional embeddings are unit-norm, NaN-free, and reversal-invariant (100 trials)" {
+    let cfg = pulsenet.model.PulseConfig { vocab_size: 64, d_model: 16, n_layers: 2, n_heads: 4, seed: 777 }
+    let qm = pulsenet.model.PulseModel.new(cfg).quantize_ternary()
+    verify.property(seed: 6014, trials: 100) { mut t =>
+        let n = t.uint_span(1, 12)
+        let ids: Vec<u32> = Vec.with_capacity(n)
+        for _ in 0..n { ids.push(t.uint_span(0, 63).to_u32()) }
+        let rev: Vec<u32> = Vec.with_capacity(n)
+        for i in 0..n { rev.push(ids[n - 1 - i]) }
+
+        let e_fwd = pulsenet.model.embed_tokens_bidirectional_ternary(qm, ids)
+        let e_rev = pulsenet.model.embed_tokens_bidirectional_ternary(qm, rev)
+        if e_fwd.len() != 16 || e_rev.len() != 16 { return false }
+        let sq: f32 = 0.0f32
+        for i in 0..16 {
+            if e_fwd[i] != e_fwd[i] { return false }
+            let diff = e_fwd[i] - e_rev[i]
+            if diff > 1e-4f32 || diff < -1e-4f32 { return false }
+            sq += e_fwd[i] * e_fwd[i]
+        }
+        sq > 0.98f32 && sq < 1.02f32
+    }
 }
