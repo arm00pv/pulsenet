@@ -56,7 +56,7 @@ def query_ollama(url: str, model: str, prompt: str, num_predict: int, keep_alive
             "stream": False,
             "think": False,
             "keep_alive": keep_alive,
-            "options": {"temperature": 0.4, "num_predict": num_predict},
+            "options": {"temperature": 0.4, "num_predict": num_predict, "num_ctx": 2048},
         }
     ).encode("utf-8")
     req = urllib.request.Request(
@@ -65,7 +65,7 @@ def query_ollama(url: str, model: str, prompt: str, num_predict: int, keep_alive
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=300) as resp:
+    with urllib.request.urlopen(req, timeout=600) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     ans = str(data.get("response", "")).strip()
     if not ans:

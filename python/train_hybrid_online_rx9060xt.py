@@ -180,8 +180,21 @@ class HybridTriLDSv5Block(nn.Module):
         return x + self.w_down(F.silu(self.w_gate(hn)) * self.w_up(hn))
 
 
+def apply_rope(x: torch.Tensor) -> torch.Tensor:
+    """Rotary Positional Embedding (RoPE) over [B, H, T, HD] so attention aligns adjacent `key = value` pairs!"""
+    _, _, T, HD = x.shape
+    half = HD // 2
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, half, device=x.device, dtype=torch.float32) / half))
+    pos = torch.arange(T, device=x.device, dtype=torch.float32)
+    freqs = torch.outer(pos, inv_freq)
+    cos = freqs.cos().unsqueeze(0).unsqueeze(0).to(x.dtype)
+    sin = freqs.sin().unsqueeze(0).unsqueeze(0).to(x.dtype)
+    x1, x2 = x[..., :half], x[..., half:]
+    return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+
+
 class SlidingWindowAttnBlock(nn.Module):
-    """Compact Sliding-Window Local Attention Layer (1 per 2-6 Tri-LDS layers, Liquid LFM2/LFM3 recipe!)."""
+    """Compact Sliding-Window Local Attention Layer with RoPE (1 per 2-6 Tri-LDS layers, Liquid LFM2/LFM3 recipe!)."""
 
     def __init__(self, d_model: int = 256, n_heads: int = 4, d_ff: int = 512, window: int = 128) -> None:
         super().__init__()
@@ -198,9 +211,9 @@ class SlidingWindowAttnBlock(nn.Module):
         B, T, D = x.shape
         xn = rmsnorm(x)
         q, k, v = self.w_qkv(xn).chunk(3, dim=-1)
-        q = q.view(B, T, self.H, self.HD).transpose(1, 2)
-        k = k.view(B, T, self.H, self.HD).transpose(1, 2)
-        v = v.view(B, T, self.H, self.HD).transpose(1, 2)
+        q = apply_rope(q.view(B, T, self.H, self.HD).transpose(1, 2).contiguous())
+        k = apply_rope(k.view(B, T, self.H, self.HD).transpose(1, 2).contiguous())
+        v = v.view(B, T, self.H, self.HD).transpose(1, 2).contiguous()
         # Fixed-window causal mask -> O(W) = O(1) memory forever! (Explicit matmul avoids RDNA4 ROCm SDPA bool-mask bug)
         idx = torch.arange(T, device=x.device)
         diff = idx.unsqueeze(1) - idx.unsqueeze(0)
