@@ -23,6 +23,13 @@
 #define PULSENET_HAS_NEON 0
 #endif
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#define PULSENET_HAS_AVX2 1
+#else
+#define PULSENET_HAS_AVX2 0
+#endif
+
 typedef struct {
     uint32_t rows, cols;
     float scale;
@@ -114,6 +121,43 @@ static void bitlinear_rows(const TernaryMatrix *m, const float *x, float *out, u
                 vacc = vmlaq_f32(vacc, vx, vw);
             }
             acc = vaddvq_f32(vacc);
+#elif PULSENET_HAS_AVX2
+            /* 8-wide AVX2 BitLinear LUT kernel: 2 packed bytes -> 8 ternary floats per cycle! */
+            static float avx_lut[256][4];
+            static int avx_lut_init = 0;
+            if (!avx_lut_init) {
+                static const float tt[4] = {0.0f, 1.0f, -1.0f, 0.0f};
+                for (int b = 0; b < 256; b++) {
+                    avx_lut[b][0] = tt[b & 3];
+                    avx_lut[b][1] = tt[(b >> 2) & 3];
+                    avx_lut[b][2] = tt[(b >> 4) & 3];
+                    avx_lut[b][3] = tt[(b >> 6) & 3];
+                }
+                avx_lut_init = 1;
+            }
+            __m256 vacc = _mm256_setzero_ps();
+            uint32_t i = 0;
+            for (; i + 1 < n4; i += 2, c += 8) {
+                uint8_t b0 = p[i], b1 = p[i + 1];
+                if ((b0 | b1) == 0u) continue;
+                __m128 wlo = _mm_loadu_ps(avx_lut[b0]);
+                __m128 whi = _mm_loadu_ps(avx_lut[b1]);
+                __m256 vw = _mm256_insertf128_ps(_mm256_castps128_ps256(wlo), whi, 1);
+                __m256 vx = _mm256_loadu_ps(x + c);
+                vacc = _mm256_fmadd_ps(vx, vw, vacc);
+            }
+            __m128 lo = _mm256_castps256_ps128(vacc);
+            __m128 hi = _mm256_extractf128_ps(vacc, 1);
+            __m128 s4 = _mm_add_ps(lo, hi);
+            s4 = _mm_hadd_ps(s4, s4);
+            s4 = _mm_hadd_ps(s4, s4);
+            acc = _mm_cvtss_f32(s4);
+            for (; i < n4; i++, c += 4) {
+                uint8_t b = p[i];
+                if (b == 0u) continue;
+                const float *w4 = avx_lut[b];
+                acc += w4[0] * x[c] + w4[1] * x[c + 1] + w4[2] * x[c + 2] + w4[3] * x[c + 3];
+            }
 #else
             for (uint32_t i = 0; i < n4; i++, c += 4) {
                 uint8_t b = p[i];
@@ -154,6 +198,21 @@ static void int8_rows(const Int8Matrix *m, const float *x, float *out, uint32_t 
             vacc1 = vmlaq_f32(vacc1, vcvtq_f32_s32(w32_hi), vld1q_f32(x + c + 4));
         }
         acc = vaddvq_f32(vaddq_f32(vacc0, vacc1));
+#elif PULSENET_HAS_AVX2
+        __m256 vacc = _mm256_setzero_ps();
+        for (; c + 8 <= cols; c += 8) {
+            __m128i w8 = _mm_loadl_epi64((const __m128i *)(row + c));
+            __m256i w32 = _mm256_cvtepi8_epi32(w8);
+            __m256 wf = _mm256_cvtepi32_ps(w32);
+            __m256 vx = _mm256_loadu_ps(x + c);
+            vacc = _mm256_fmadd_ps(wf, vx, vacc);
+        }
+        __m128 lo = _mm256_castps256_ps128(vacc);
+        __m128 hi = _mm256_extractf128_ps(vacc, 1);
+        __m128 s4 = _mm_add_ps(lo, hi);
+        s4 = _mm_hadd_ps(s4, s4);
+        s4 = _mm_hadd_ps(s4, s4);
+        acc = _mm_cvtss_f32(s4);
 #endif
         for (; c < cols; c++) acc += (float)row[c] * x[c];
         out[r] = acc * m->row_scales[r];
@@ -592,11 +651,13 @@ int main(int argc, char **argv) {
             float dot = 0.0f;
             for (uint32_t j = 0; j < m.d_model; j++) dot += ea[j] * eb[j];
             printf("PulseNet Edge Embed (d=%u, %zu+%zu toks) | cosine_similarity = %.7f | %.2f ms/embed (%s %dT)\n",
-                   m.d_model, n_a, n_b, dot, ms, PULSENET_HAS_NEON ? "NEON" : "SIMD", g_num_threads);
+                   m.d_model, n_a, n_b, dot, ms,
+                   PULSENET_HAS_NEON ? "NEON" : (PULSENET_HAS_AVX2 ? "AVX2" : "SCALAR"), g_num_threads);
             free(eb);
         } else {
             printf("PulseNet Edge Embed (d=%u, %zu toks) | head=[%.4f, %.4f, %.4f, %.4f] | %.2f ms/embed (%s %dT)\n",
-                   m.d_model, n_a, ea[0], ea[1], ea[2], ea[3], ms, PULSENET_HAS_NEON ? "NEON" : "SIMD", g_num_threads);
+                   m.d_model, n_a, ea[0], ea[1], ea[2], ea[3], ms,
+                   PULSENET_HAS_NEON ? "NEON" : (PULSENET_HAS_AVX2 ? "AVX2" : "SCALAR"), g_num_threads);
         }
         free(ea);
         pool_shutdown();

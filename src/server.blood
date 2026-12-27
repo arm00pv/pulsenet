@@ -404,21 +404,36 @@ priv fn handle_openai_chat(mut srv: PulseServer, body: str) -> HttpResponse {
 }
 
 /// OpenAI-compatible `POST /v1/embeddings` endpoint returning strictly unit-norm 1.58-bit semantic vectors
-/// (`d_model`-D) with zero KV cache — drop-in neural embedding server for `VaultIR`, Graph-RAG & Long-Term Memory!
+/// with Matryoshka Representation Learning (MRL) dynamic `dimensions` truncation (`128 / 256 / 384 / 512 / 768`)
+/// and zero KV cache — drop-in neural embedding server for `VaultIR`, Graph-RAG & Long-Term Memory!
 priv fn handle_openai_embeddings(srv: PulseServer, body: str) -> HttpResponse {
     let cur = std.json.Cursor.new(body)
-    let parsed: Option<(str, str)> = try {
+    let parsed: Option<(str, str, u64)> = try {
         let inp_txt = cur.str_or("input", "")?
         let model_req = cur.str_or("model", srv.model_label)?
-        Option<(str, str)>.Some((inp_txt, model_req))
+        let req_dim = cur.u64_or("dimensions", 0)?
+        Option<(str, str, u64)>.Some((inp_txt, model_req, req_dim))
     } catch {
-        std.json.Bad { .. } => Option<(str, str)>.None
+        std.json.Bad { .. } => Option<(str, str, u64)>.None
     }
     let Some(inp) = parsed else {
         return json_err(400, "Invalid embeddings JSON: expected {\"input\":\"...\",\"model\":\"pulse-embed\"}")
     }
     let pids = encode_text(srv, inp.0)
-    let vec = pulsenet.model.embed_tokens_ternary(srv.qmodel, pids)
+    let full_vec = pulsenet.model.embed_tokens_ternary(srv.qmodel, pids)
+    // Matryoshka dynamic truncation + L2 re-normalization when `"dimensions": D` is requested
+    let out_dim = if inp.2 > 0 && inp.2 < full_vec.len() { inp.2 } else { full_vec.len() }
+    let vec: Vec<f32> = Vec.with_capacity(out_dim)
+    let sq: f32 = 0.0f32
+    for i in 0..out_dim {
+        let v = full_vec[i]
+        vec.push(v)
+        sq += v * v
+    }
+    if out_dim < full_vec.len() && sq > 1e-12f32 {
+        let inv_n = pulsenet.bitlinear.safe_rsqrt(sq)
+        for i in 0..out_dim { vec[i] = vec[i] * inv_n }
+    }
     let out = std.bytes.Bytes.with_capacity(vec.len() * 10 + 256)
     out.push_str("{\"object\":\"list\",\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[")
     for i in 0..vec.len() {
