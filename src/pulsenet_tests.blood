@@ -93,7 +93,7 @@ test "server: Neural Lab HTTP endpoints (/health, /stats, /v1/train, /v1/generat
 }
 
 test "ffi: zero-Unsafe C-ABI exports match BitLinear ternary ops and BLAKE3 signing" {
-    assert pulsenet.ffi.pulsenet_version_abi() == 1000
+    assert pulsenet.ffi.pulsenet_version_abi() == 1100
     assert pulsenet.ffi.pulsenet_state_bytes(2, 32, 4) == 2048
     let trits: Vec<i8> = [1i8, -1i8, 0i8, 1i8]
     let packed: Vec<u8> = [0u8, 0u8]
@@ -421,4 +421,21 @@ test "verify: property proof that embed_tokens_ternary yields strictly unit-norm
         let sim_self = pulsenet.model.cosine_similarity(e, e)
         sq > 0.98f32 && sq < 1.02f32 && sim_self > 0.98f32 && sim_self < 1.02f32
     }
+}
+
+test "server: OpenAI MRL dynamic dimensions truncation & /api/embed alias" {
+    let cfg = pulsenet.model.PulseConfig { vocab_size: 128, d_model: 16, n_layers: 1, n_heads: 2, seed: 99 }
+    let srv = pulsenet.server.PulseServer.new(cfg)
+
+    let r_full = pulsenet.server.handle_request(mut srv, "POST", "/v1/embeddings", "{\"input\":\"pulsenet mrl test\"}")
+    assert r_full.status == 200
+    assert r_full.body.contains("\"dimensions\":16")
+
+    let r_mrl = pulsenet.server.handle_request(mut srv, "POST", "/v1/embeddings", "{\"input\":\"pulsenet mrl test\",\"dimensions\":8}")
+    assert r_mrl.status == 200
+    assert r_mrl.body.contains("\"dimensions\":8")
+
+    let r_alias = pulsenet.server.handle_request(mut srv, "POST", "/api/embed", "{\"input\":\"pulsenet mrl test\",\"dimensions\":4}")
+    assert r_alias.status == 200
+    assert r_alias.body.contains("\"dimensions\":4")
 }

@@ -19,7 +19,7 @@ priv fn has_flag(args: [str], flag: str) -> bool {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    print_line("PulseNet v0.6.0 — Multimodal 1.58-bit Hybrid Liquid-Delta AI, Learned FSQ Codecs & Persistent .pstate (Native Blood)")?
+    print_line("PulseNet v1.1.0 — 5.5x Pure-Blood 1.58-bit Hybrid Liquid-Delta AI, MRL Embeddings & Multimodal FSQ Codecs (Native Blood)")?
     print_line("")?
     print_line("Usage: pulsenet <command> [options]")?
     print_line("")?
@@ -217,7 +217,7 @@ pub fn main() -> u8 {
                 print_usage()?
             } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
                 let abi = pulsenet.ffi.pulsenet_version_abi()
-                print_line("pulsenet 1.0.0 (abi=${abi}, Blood native OpenAI Chat + /v1/embeddings + 8-Band Spectral FSQ + Specialist Family)")?
+                print_line("pulsenet 1.1.0 (abi=${abi}, 5.5x Pure-Blood BitLinear + OpenAI MRL /v1/embeddings + 8-Band Spectral FSQ + Specialist Family)")?
             } else if cmd == "embed" {
                 let model_path = "model.pnet"
                 let tok_path = ""

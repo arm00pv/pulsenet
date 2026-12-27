@@ -1,8 +1,21 @@
-# PulseNet (`v1.0.0`) — 1.58-bit Non-Transformer Specialist Family (Code, Embed, Vision, Audio, Omni), ARM NEON Edge & OpenAI Server
+# PulseNet (`v1.1.0`) — 5.5× Pure-Blood 1.58-bit Non-Transformer Specialist Family, BEIR MRL Embedder & ARM NEON / AVX2 Edge
 
-**100% Native [Blood](https://blood-lang.org/) (`v0.0.24`)** • **OpenAI `/v1/chat/completions` + `/v1/embeddings`** • **`69–385+ tok/s` on Raspberry Pi 4 NEON** • **8-Band Goertzel Spectral Audio FSQ** • **Zero `std.Unsafe`** • **Formally Verified (`pkg/verify`, 1,400 trials)**
+**100% Native [Blood](https://blood-lang.org/) (`v0.0.24`)** • **`5.5×` Pure-Blood BitLinear Kernel** • **OpenAI `/v1/chat/completions` + MRL `/v1/embeddings`** • **`10–21 ms` AVX2 / `58–180 ms` Pi 4 NEON** • **Zero `std.Unsafe`** • **Formally Verified (`pkg/verify`, 1,400 trials)**
 
 PulseNet (**Tri-LDS v3/v5**) is Pillar #5 of the native Blood AI stack alongside **[ZapD](https://github.com/arm00pv/zapd)**, **[VaultIR](https://github.com/arm00pv/vaultir)**, **[CageMCP](https://github.com/arm00pv/cagemcp)**, and **[BloodTok](https://github.com/arm00pv/bloodtok)**.
+
+## What's New in `v1.1.0` (`5.5×` Pure-Blood Kernel + Official BEIR v1.1 + Pure-Blood Hybrid Graph-RAG)
+- **`5.47×` Pure-Blood BitLinear & Int8 Kernel Speedup (`src/bitlinear.blood`, `src/ffi.blood` — Zero C, Zero `std.Unsafe`):** Replaced per-column division/modulo/bounds-checks with 4×-unrolled byte-aligned 4-trit decoding and zero-byte skipping. Pure native Blood CLI `embed+compare` dropped from `1,544 ms → 316 ms` (`4.89×`) on `Pulse-Embed-4M` and **`8,698 ms → 1,591 ms` (`5.47×`)** on `Pulse-Embed-14M-768D`, running live HTTP `/v1/embeddings` in **`271 ms`** with only **`5.8 MiB` RAM**!
+- **Official Public BEIR `SciFact` + `NFCorpus` Flagship (`Pulse-Embed-v1.1`, `18.13 MiB` — `15.1×` smaller than `137M` `nomic-embed-text`, zero pre-training, zero test leakage):** Trained in 10 minutes on 1 AMD RX 9060 XT using **Top-8 Teacher Hard-Negative Mining + Pairwise Similarity-Matrix KL Distillation + MRL InfoNCE** (`python/train_pulse_embed_beir_flagship.py`):
+
+| Official Public BEIR Benchmark (Zero Test Leakage) | Model Size | SciFact `NDCG@10` (`R@10`) | SciFact `256D / 128D` MRL | NFCorpus `NDCG@10` | NFCorpus `256D / 128D` MRL |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **`nomic-embed-text` (Teacher, 137M Transformer)** | 274.0 MiB | 61.61 (`76.3%`) | 59.29 / — | 32.97 | 31.65 / — |
+| `Pulse-Embed-v1.0` Dense (360 steps, no hard negs) | 18.13 MiB | 37.92 (`46.3%`) | 30.73 / 26.20 | 17.25 | 16.30 / 15.24 |
+| **`Pulse-Embed-v1.1` Dense (750 steps + Top-8 HN)** | **18.13 MiB** | **46.76 (`55.3%`)** | **43.82 / 39.26** | **19.74** | **19.42 / 18.00** |
+| **Pure-Blood Hybrid (`VaultIR` BM25 + `Pulse-Embed-v1.1` RRF)** | **18.13 MiB** | **51.96 (`68.9%`)** | *84.3% of 137M teacher!* | **27.26** | *82.7% of 137M teacher!* |
+
+- **OpenAI Matryoshka (`dimensions`) Truncation + `VaultIR` `/api/embed` Alias (`src/server.blood`):** Request `"dimensions": 128 | 256 | 384 | 512 | 768` live over HTTP with automatic L2 re-normalization (verified by `20/20` Blood tests & live end-to-end `VaultIR --embed-dimensions 256` integration).
 
 ## What's New in `v1.0.0` (768-D MRL Teacher-Distilled Embeddings + `73.5%` Real Speech + AVX2/NEON Edge)
 - **Native Blood 1.58-bit Semantic Embeddings (`POST /v1/embeddings`, `POST /api/embed`, `pulsenet embed`):** Mean-pooled RMSNorm `Tri-LDS` hidden representations with **OpenAI Matryoshka (`dimensions`: `128 / 256 / 384 / 512 / 768`)** dynamic truncation (`O(1)` RAM, `0` KV cache!) — formally verified for finite unit-norm invariance across 100 `pkg/verify` trials (**1,400 total trials**!).

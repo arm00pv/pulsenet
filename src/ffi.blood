@@ -1,10 +1,10 @@
 namespace pulsenet.ffi
 
-// Zero-`std.Unsafe` C-ABI Exports for PulseNet v1.0.0 (`pulsenet.dll` / `libpulsenet.so` / `libpulsenet.dylib`).
+// Zero-`std.Unsafe` C-ABI Exports for PulseNet v1.1.0 (`pulsenet.dll` / `libpulsenet.so` / `libpulsenet.dylib`).
 
 @export("pulsenet_version_abi")
 pub fn pulsenet_version_abi() -> u32 {
-    1000
+    1100
 }
 
 @export("pulsenet_state_bytes")
@@ -30,16 +30,39 @@ pub fn pulsenet_unpack_trits(packed: [u8], count: u64, mut out_trits: [i8]) -> u
     n
 }
 
-/// Addition/subtraction-only 1.58-bit ternary dot product (ZERO multiplies in the inner loop!).
+/// Addition/subtraction-only 1.58-bit ternary dot product (ZERO multiplies in the inner loop;
+/// 4x-unrolled byte-aligned 4-trit decoding with zero-byte skipping!).
 @export("pulsenet_bitlinear_dot")
 pub fn pulsenet_bitlinear_dot(packed_row: [u8], x: [f32], scale: f32) -> f32 {
     let acc: f32 = 0.0f32
-    for c in 0..x.len() {
-        let byte_idx = c / 4
-        let shift = ((c % 4) * 2).to_u8()
-        let code = if byte_idx < packed_row.len() { (packed_row[byte_idx] >> shift) & 0x03u8 } else { 0u8 }
-        if code == 1u8 { acc += x[c] }
-        else if code == 2u8 { acc -= x[c] }
+    let n = x.len()
+    let full_bytes = std.num.min(n / 4, packed_row.len())
+    let col: u64 = 0
+    for b in 0..full_bytes {
+        let byte = packed_row[b]
+        if byte != 0u8 {
+            let c0 = byte & 0x03u8
+            if c0 == 1u8 { acc += x[col] } else if c0 == 2u8 { acc -= x[col] }
+            let c1 = (byte >> 2) & 0x03u8
+            if c1 == 1u8 { acc += x[col + 1] } else if c1 == 2u8 { acc -= x[col + 1] }
+            let c2 = (byte >> 4) & 0x03u8
+            if c2 == 1u8 { acc += x[col + 2] } else if c2 == 2u8 { acc -= x[col + 2] }
+            let c3 = (byte >> 6) & 0x03u8
+            if c3 == 1u8 { acc += x[col + 3] } else if c3 == 2u8 { acc -= x[col + 3] }
+        }
+        col += 4
+    }
+    if col < n && full_bytes < packed_row.len() {
+        let tail = packed_row[full_bytes]
+        if tail != 0u8 {
+            let shift: u8 = 0u8
+            for c in col..n {
+                let code = (tail >> shift) & 0x03u8
+                if code == 1u8 { acc += x[c] }
+                else if code == 2u8 { acc -= x[c] }
+                shift += 2u8
+            }
+        }
     }
     acc * scale
 }
