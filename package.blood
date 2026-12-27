@@ -1,0 +1,15 @@
+Package {
+    name: "pulsenet"
+    version: "0.1.0"
+    entry: "pulsenet.cli.main"
+    ffi: Ffi { symbols: ["pulsenet_*"] }
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    windows: Windows {
+        product: "PulseNet"
+        description: "1.58-bit Ternary Liquid-Delta State-Space Non-Transformer AI Architecture & Trainer (Native Blood)"
+        company: "arm00pv"
+        copyright: "Apache-2.0"
+    }
+}

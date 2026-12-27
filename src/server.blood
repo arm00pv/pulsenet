@@ -1,0 +1,363 @@
+namespace pulsenet.server
+
+// Native Blood HTTP/1.1 Keep-Alive Server + Interactive PulseNet Liquid-Delta Neural Lab (`/ui`).
+// Endpoints:
+//   GET  /health        -> Engine health, architecture, param count & O(1) state bytes
+//   GET  /stats         -> Training runs, tokens generated, FP32 vs 1.58-bit ternary footprint
+//   GET  /ui            -> Interactive browser Neural Lab (Live Train -> Quantize -> Generate!)
+//   POST /v1/train      -> Live BPTT training on text + automatic 1.58-bit ternary re-quantization
+//   POST /v1/generate   -> Autoregressive generation (FP32 or 1.58-bit addition-only ternary!)
+//   POST /v1/draft      -> ZapD Mode 2.5 speculative draft endpoint (`tokens -> drafted_ids`)
+
+pub struct PulseServer {
+    pub model: pulsenet.model.PulseModel
+    pub qmodel: pulsenet.model.TernaryPulseModel
+    pub train_steps_total: u64
+    pub tokens_generated_total: u64
+    pub last_loss: f32
+}
+
+pub fn PulseServer.new(cfg: pulsenet.model.PulseConfig) -> PulseServer {
+    let m = pulsenet.model.PulseModel.new(cfg)
+    let qm = m.quantize_ternary()
+    PulseServer {
+        model: m
+        qmodel: qm
+        train_steps_total: 0
+        tokens_generated_total: 0
+        last_loss: 5.54f32
+    }
+}
+
+pub struct HttpResponse {
+    pub status: u16
+    pub content_type: str
+    pub body: str
+}
+
+priv fn json_ok(body: str) -> HttpResponse {
+    HttpResponse { status: 200, content_type: "application/json", body: body.clone() }
+}
+
+priv fn json_err(status: u16, msg: str) -> HttpResponse {
+    let out = std.bytes.Bytes.with_capacity(msg.len() + 32)
+    out.push_str("{\"error\":")
+    pulsenet.bitlinear.push_json_str(mut out, msg)
+    out.push_byte('}')
+    HttpResponse { status, content_type: "application/json", body: out.to_str() ?? "{}" }
+}
+
+priv fn status_text(code: u16) -> str {
+    if code == 200 { "OK" }
+    else if code == 400 { "Bad Request" }
+    else if code == 404 { "Not Found" }
+    else { "Internal Server Error" }
+}
+
+priv fn push_f32_3dp(mut out: std.bytes.Bytes, v: f32) {
+    let neg = v < 0.0f32
+    let av = if neg { -v } else { v }
+    let scaled = ((av.to_f64() * 1000.0) + 0.5).to_u64()
+    let whole = scaled / 1000
+    let frac = scaled % 1000
+    if neg { out.push_byte('-') }
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 100 { out.push_byte('0') }
+    if frac < 10 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+priv fn handle_health(srv: PulseServer) -> HttpResponse {
+    let st_bytes = pulsenet.model.PulseState.new(srv.model.cfg).state_bytes()
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"status\":\"ok\",\"engine\":\"pulsenet\",\"arch\":\"Tri-LDS-1.58bit\",\"version\":\"0.1.0\",\"params\":")
+    out.push_u64(srv.model.param_count())
+    out.push_str(",\"o1_state_bytes\":")
+    out.push_u64(st_bytes)
+    out.push_str(",\"kv_cache_bytes\":0}")
+    json_ok(out.to_str() ?? "{}")
+}
+
+priv fn handle_stats(srv: PulseServer) -> HttpResponse {
+    let params = srv.model.param_count()
+    let fp32_bytes = params * 4
+    let pnet_bytes = pulsenet.model.serialize_pnet(srv.qmodel).len()
+    let st_bytes = srv.model.cfg.n_layers * srv.model.cfg.d_model * srv.model.cfg.d_model * 4
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"engine\":\"pulsenet\",\"arch\":\"Tri-LDS (1.58-bit Ternary Liquid-Delta SSM)\",\"version\":\"0.1.0\",\"vocab_size\":")
+    out.push_u64(srv.model.cfg.vocab_size)
+    out.push_str(",\"d_model\":")
+    out.push_u64(srv.model.cfg.d_model)
+    out.push_str(",\"n_layers\":")
+    out.push_u64(srv.model.cfg.n_layers)
+    out.push_str(",\"params\":")
+    out.push_u64(params)
+    out.push_str(",\"fp32_bytes\":")
+    out.push_u64(fp32_bytes)
+    out.push_str(",\"ternary_pnet_bytes\":")
+    out.push_u64(pnet_bytes)
+    out.push_str(",\"o1_state_bytes\":")
+    out.push_u64(st_bytes)
+    out.push_str(",\"train_steps_total\":")
+    out.push_u64(srv.train_steps_total)
+    out.push_str(",\"tokens_generated_total\":")
+    out.push_u64(srv.tokens_generated_total)
+    out.push_str(",\"last_loss\":")
+    push_f32_3dp(mut out, srv.last_loss)
+    out.push_byte('}')
+    json_ok(out.to_str() ?? "{}")
+}
+
+priv fn handle_train(mut srv: PulseServer, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let parsed: Option<(str, u64, f64)> = try {
+        let text = cur.str_or("text", "")?
+        let epochs = cur.u64_or("epochs", 20)?
+        let lr = cur.f64_or("lr", 0.35)?
+        Option<(str, u64, f64)>.Some((text, epochs, lr))
+    } catch {
+        std.json.Bad { .. } => Option<(str, u64, f64)>.None
+    }
+    let Some(inp) = parsed else { return json_err(400, "Invalid JSON: expected {\"text\":\"...\",\"epochs\":20,\"lr\":0.35}") }
+    let ids = pulsenet.model.bytes_to_ids(inp.0)
+    if ids.len() < 2 { return json_err(400, "Training text must be at least 2 bytes.") }
+    let safe_epochs = std.num.min(200u64, std.num.max(1u64, inp.1))
+    let rep = pulsenet.model.train_epochs(mut srv.model, ids, safe_epochs, inp.2.to_f32())
+    srv.qmodel = srv.model.quantize_ternary()
+    srv.train_steps_total += safe_epochs
+    srv.last_loss = rep.final_loss
+
+    let pnet_bytes = pulsenet.model.serialize_pnet(srv.qmodel).len()
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"epochs\":")
+    out.push_u64(rep.steps)
+    out.push_str(",\"initial_loss\":")
+    push_f32_3dp(mut out, rep.initial_loss)
+    out.push_str(",\"final_loss\":")
+    push_f32_3dp(mut out, rep.final_loss)
+    out.push_str(",\"initial_ppl\":")
+    push_f32_3dp(mut out, rep.initial_ppl)
+    out.push_str(",\"final_ppl\":")
+    push_f32_3dp(mut out, rep.final_ppl)
+    out.push_str(",\"ternary_pnet_bytes\":")
+    out.push_u64(pnet_bytes)
+    out.push_byte('}')
+    json_ok(out.to_str() ?? "{}")
+}
+
+priv fn handle_generate(mut srv: PulseServer, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let parsed: Option<(str, u64, bool)> = try {
+        let prompt = cur.str_or("prompt", "")?
+        let max_tok = cur.u64_or("max_tokens", 48)?
+        let use_ternary = cur.bool_or("ternary", true)?
+        Option<(str, u64, bool)>.Some((prompt, max_tok, use_ternary))
+    } catch {
+        std.json.Bad { .. } => Option<(str, u64, bool)>.None
+    }
+    let Some(inp) = parsed else { return json_err(400, "Invalid JSON: expected {\"prompt\":\"...\",\"max_tokens\":48,\"ternary\":true}") }
+    let pids = pulsenet.model.bytes_to_ids(inp.0)
+    if pids.is_empty() { return json_err(400, "Prompt must not be empty.") }
+    let safe_max = std.num.min(256u64, std.num.max(1u64, inp.1))
+    let probe_st = pulsenet.model.PulseState.new(srv.model.cfg)
+    let _ = pulsenet.model.forward_step_ternary(srv.qmodel, mut probe_st, pids[0])
+    let state_energy = probe_st.l2_energy()
+    let gen_ids = if inp.2 {
+        pulsenet.model.generate_ternary(srv.qmodel, pids, safe_max)
+    } else {
+        pulsenet.model.generate_fp32(srv.model, pids, safe_max)
+    }
+    srv.tokens_generated_total += gen_ids.len()
+    let text = pulsenet.model.ids_to_text(gen_ids)
+    let out = std.bytes.Bytes.with_capacity(text.len() + 224)
+    out.push_str("{\"mode\":")
+    pulsenet.bitlinear.push_json_str(mut out, if inp.2 { "1.58bit-ternary" } else { "fp32" })
+    out.push_str(",\"generated_text\":")
+    pulsenet.bitlinear.push_json_str(mut out, text)
+    out.push_str(",\"tokens_generated\":")
+    out.push_u64(gen_ids.len())
+    out.push_str(",\"o1_state_bytes\":")
+    out.push_u64(probe_st.state_bytes())
+    out.push_str(",\"state_energy\":")
+    push_f32_3dp(mut out, state_energy)
+    out.push_byte('}')
+    json_ok(out.to_str() ?? "{}")
+}
+
+priv fn handle_draft(mut srv: PulseServer, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let parsed: Option<(Vec<u32>, u64, bool)> = try {
+        let toks: Vec<u32> = []
+        if cur.opt_field("tokens")? is .Some(arr) {
+            let iter = arr
+            while iter.next_elem()? is .Some(el) {
+                toks.push(el.as_u64()?.to_u32())
+            }
+        }
+        let k = cur.u64_or("k", 8)?
+        let use_ternary = cur.bool_or("ternary", true)?
+        Option<(Vec<u32>, u64, bool)>.Some((toks, k, use_ternary))
+    } catch {
+        std.json.Bad { .. } => Option<(Vec<u32>, u64, bool)>.None
+    }
+    let Some(inp) = parsed else { return json_err(400, "Invalid JSON: expected {\"tokens\":[...],\"k\":8}") }
+    let safe_k = std.num.min(32u64, std.num.max(1u64, inp.1))
+    let drafted = if inp.2 {
+        pulsenet.model.generate_ternary(srv.qmodel, inp.0, safe_k)
+    } else {
+        pulsenet.model.generate_fp32(srv.model, inp.0, safe_k)
+    }
+    srv.tokens_generated_total += drafted.len()
+    let out = std.bytes.Bytes.with_capacity(drafted.len() * 8 + 96)
+    out.push_str("{\"arch\":\"Tri-LDS-1.58bit\",\"draft_tokens\":[")
+    for i in 0..drafted.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_u64(drafted[i].to_u64())
+    }
+    out.push_str("]}")
+    json_ok(out.to_str() ?? "{}")
+}
+
+pub fn render_ui_html() -> str {
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>PulseNet v0.1.0 — 1.58-bit Liquid-Delta Non-Transformer Neural Lab</title><style>body{margin:0;background:#070d12;color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.5}header{padding:20px 28px;border-bottom:1px solid #16303d;background:linear-gradient(120deg,#081d26,#10261d);display:flex;justify-content:space-between;align-items:center}h1{margin:0;font-size:20px}.badge{background:#064e3b;color:#6ee7b7;border:1px solid #10b981;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600}main{max-width:1160px;margin:24px auto;padding:0 20px;display:grid;gap:16px}.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}.card{background:#0c1720;border:1px solid #1c3140;border-radius:12px;padding:16px}.kpi-v{font-size:24px;font-weight:700;margin-top:4px;color:#34d399}.kpi-l{font-size:11px;color:#8b949e;text-transform:uppercase;letter-spacing:.6px}.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:860px){.grid2{grid-template-columns:1fr}}textarea,input{width:100%;box-sizing:border-box;background:#071018;color:#e6edf3;border:1px solid #233c4d;border-radius:8px;padding:10px;font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:6px 0 10px}button{background:#10b981;color:#04120c;border:none;border-radius:8px;padding:9px 16px;font-weight:700;cursor:pointer}button:hover{background:#059669;color:#fff}pre{background:#060c12;border:1px solid #1b2f3d;border-radius:8px;padding:12px;overflow:auto;font-size:12px;max-height:240px}</style></head><body><header><div><h1>PulseNet <span style=\"color:#34d399\">v0.1.0</span> — 1.58-bit Ternary Liquid-Delta SSM (Non-Transformer)</h1><div style=\"font-size:12px;color:#94a3b8\">Zero KV Cache • O(1) Fast-Weight Delta-Rule Memory • Addition-Only BitLinear • Native Blood</div></div><span class=\"badge\">NON-TRANSFORMER • 0 KV CACHE</span></header><main><section class=\"kpis\"><div class=\"card\"><div class=\"kpi-l\">Parameters</div><div id=\"kPar\" class=\"kpi-v\">0</div></div><div class=\"card\"><div class=\"kpi-l\">FP32 vs 1.58-bit .pnet</div><div id=\"kComp\" class=\"kpi-v\">-</div></div><div class=\"card\"><div class=\"kpi-l\">O(1) State RAM</div><div id=\"kState\" class=\"kpi-v\">0 B</div></div><div class=\"card\"><div class=\"kpi-l\">Last Train Loss</div><div id=\"kLoss\" class=\"kpi-v\">-</div></div></section><section class=\"grid2\"><div class=\"card\"><h3 style=\"margin-top:0\">1. Live Native Blood Training (BPTT + 1.58-bit Quantize)</h3><textarea id=\"trainTxt\" rows=\"4\">PulseNet is a native Blood non-transformer Liquid-Delta model with zero KV cache and 1.58-bit ternary weights!</textarea><button onclick=\"runTrain()\">Train 35 Epochs &amp; Quantize to 1.58-bit</button><pre id=\"trainOut\">Ready to train live on CPU in pure Blood.</pre></div><div class=\"card\"><h3 style=\"margin-top:0\">2. Generate (FP32 vs Addition-Only 1.58-bit Ternary)</h3><input id=\"promptTxt\" value=\"PulseNet is a \"><div style=\"display:flex;gap:8px\"><button onclick=\"runGen(false)\">Generate (FP32)</button><button onclick=\"runGen(true)\" style=\"background:#06b6d4\">Generate (1.58-bit Ternary)</button></div><pre id=\"genOut\">Train first, then generate!</pre></div></section></main><script>async function refresh(){const s=await (await fetch('/stats')).json();document.getElementById('kPar').textContent=s.params.toLocaleString();document.getElementById('kComp').textContent=(s.fp32_bytes/1024).toFixed(1)+'KB -> '+(s.ternary_pnet_bytes/1024).toFixed(1)+'KB';document.getElementById('kState').textContent=(s.o1_state_bytes/1024).toFixed(1)+' KB';document.getElementById('kLoss').textContent=s.last_loss;}async function runTrain(){document.getElementById('trainOut').textContent='Training in native Blood...';const r=await (await fetch('/v1/train',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:document.getElementById('trainTxt').value,epochs:35,lr:0.45})})).json();document.getElementById('trainOut').textContent=JSON.stringify(r,null,2);refresh();}async function runGen(tern){const r=await (await fetch('/v1/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:document.getElementById('promptTxt').value,max_tokens:64,ternary:tern})})).json();document.getElementById('genOut').textContent=JSON.stringify(r,null,2);refresh();}refresh();</script></body></html>"
+}
+
+pub fn handle_request(
+    mut srv: PulseServer,
+    method: str,
+    path: str,
+    body: str,
+) -> HttpResponse {
+    if method == "GET" && path == "/health" { return handle_health(srv) }
+    if method == "GET" && path == "/stats" { return handle_stats(srv) }
+    if method == "GET" && (path == "/" || path == "/ui") {
+        return HttpResponse { status: 200, content_type: "text/html; charset=utf-8", body: render_ui_html() }
+    }
+    if method == "POST" && path == "/v1/train" { return handle_train(mut srv, body) }
+    if method == "POST" && path == "/v1/generate" { return handle_generate(mut srv, body) }
+    if method == "POST" && path == "/v1/draft" { return handle_draft(mut srv, body) }
+    json_err(404, "Unknown endpoint: ${method} ${path}")
+}
+
+priv fn parse_content_length(headers_str: str) -> u64 {
+    let lines = headers_str.lines()
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("Content-Length:") || line.starts_with("content-length:") {
+            let parts = line.split(":")
+            if parts.len() >= 2 { return std.num.parse_u64(parts[1].trim()) ?? 0 }
+        }
+    }
+    0
+}
+
+priv fn client_wants_close(headers_str: str) -> bool {
+    let lines = headers_str.lines()
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("Connection:") || line.starts_with("connection:") {
+            if line.contains("close") || line.contains("Close") { return true }
+        }
+    }
+    false
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> Option<(str, str, str, bool)> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end: u64 = std.u64.MAX
+    let content_len: u64 = 0
+    for _i in 0..256 {
+        let n = std.sys.Net.recv(fd, mut buf) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if n == 0 { break }
+        let raw_str = buf.to_str() ?? ""
+        if hdr_end == std.u64.MAX {
+            if (try raw_str.find("\r\n\r\n")).ok() is .Some(pos) {
+                hdr_end = pos + 4
+                let hv: view str = raw_str[0..pos]
+                content_len = parse_content_length(hv.to_owned())
+            }
+        }
+        if hdr_end != std.u64.MAX && buf.len() >= hdr_end + content_len { break }
+        if buf.len() > 2_097_152 { break }
+    }
+    if hdr_end == std.u64.MAX { return .None }
+    let full = buf.to_str() ?? ""
+    let hv: view str = full[0..(hdr_end - 4)]
+    let hdr_owned = hv.to_owned()
+    let wants_close = client_wants_close(hdr_owned)
+    let lines = hdr_owned.lines()
+    if lines.is_empty() { return .None }
+    let parts = lines[0].trim().split(" ")
+    if parts.len() < 2 { return .None }
+    let method = parts[0].clone()
+    let raw_path = parts[1].clone()
+    let path: str = if (try raw_path.find("?")).ok() is .Some(q) {
+        let p: view str = raw_path[0..q]
+        p.to_owned()
+    } else {
+        raw_path
+    }
+    let body_end = std.num.min(full.len(), hdr_end + content_len)
+    let bv: view str = full[hdr_end..body_end]
+    .Some((method, path, bv.to_owned(), wants_close))
+}
+
+priv fn write_http_response(fd: std.os.Fd, resp: HttpResponse, keep_alive: bool) -> bool needs { std.sys.Net, std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(resp.body.len() + 224)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(resp.status.to_u64())
+    out.push_byte(' ')
+    out.push_str(status_text(resp.status))
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(resp.content_type)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(resp.body.len())
+    out.push_str("\r\nX-PulseNet-Version: 0.1.0")
+    if keep_alive {
+        out.push_str("\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
+    } else {
+        out.push_str("\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
+    }
+    out.push_str(resp.body)
+    std.sys.Net.send(fd, out) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("pulsenet: client closed connection during write")
+            return false
+        }
+    }
+    true
+}
+
+pub fn serve_http(
+    mut srv: PulseServer,
+    port: u16,
+) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+
+    let st_bytes = srv.model.cfg.n_layers * srv.model.cfg.d_model * srv.model.cfg.d_model * 4
+    std.sys.Stdio.write_out("PulseNet v0.1.0 Tri-LDS Non-Transformer Neural Lab (Blood Native) on http://127.0.0.1:${port}\n")?
+    std.sys.Stdio.write_out("  Neural Lab UI : http://127.0.0.1:${port}/ui\n")?
+    std.sys.Stdio.write_out("  Architecture  : 1.58-bit Ternary Liquid-Delta SSM (d=${srv.model.cfg.d_model}, L=${srv.model.cfg.n_layers}, params=${srv.model.param_count()}, O(1) state=${st_bytes}B)\n")?
+
+    loop (served: u64 = 0) {
+        let client_res = try std.sys.Net.accept(listener)
+        match move client_res {
+            .Ok(conn) => {
+                for _i in 0..500 {
+                    let Some(req) = read_http_request(conn) else { break }
+                    let keep_alive = !req.3
+                    let resp = handle_request(mut srv, req.0, req.1, req.2)
+                    if !write_http_response(conn, resp, keep_alive) || !keep_alive { break }
+                }
+                std.sys.Net.close_quiet(move conn)
+                continue(served + 1)
+            }
+            .Err(_) => break
+        }
+    }
+}

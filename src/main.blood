@@ -1,0 +1,201 @@
+namespace pulsenet.cli
+
+// Native Blood CLI for PulseNet v0.1.0 (`pulsenet.exe` / `pulsenet`):
+//   pulsenet bench [--json]                                  Train Tri-LDS live, quantize to 1.58-bit, verify .pnet & generate
+//   pulsenet train <file> [--epochs 30] [--lr 0.4] [--out model.pnet]
+//   pulsenet generate --model model.pnet --prompt TEXT [--max-tokens 48]
+//   pulsenet serve [--port 8795] [--d-model 32] [--layers 2]
+//   pulsenet version | help
+
+priv fn print_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${s}\n")?
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag { return true }
+    }
+    false
+}
+
+priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print_line("PulseNet v0.1.0 — 1.58-bit Ternary Liquid-Delta Non-Transformer AI Architecture (Native Blood)")?
+    print_line("")?
+    print_line("Usage: pulsenet <command> [options]")?
+    print_line("")?
+    print_line("Commands:")?
+    print_line("  bench    [--json]                                       Run live training, 1.58-bit quantization & O(1) state bench")?
+    print_line("  train    <file> [--epochs 30] [--lr 0.4] [--out F.pnet] Train on corpus & save BLAKE3 1.58-bit .pnet checkpoint")?
+    print_line("  generate --model F.pnet --prompt TEXT [--max-tokens 48] Run addition-only 1.58-bit ternary inference")?
+    print_line("  serve    [--port 8795] [--d-model 32] [--layers 2]      Start HTTP Neural Lab + ZapD /v1/draft endpoint")?
+    print_line("  version")?
+}
+
+priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let cfg = pulsenet.model.PulseConfig { vocab_size: 128, d_model: 24, n_layers: 2, seed: 77 }
+    let m = pulsenet.model.PulseModel.new(cfg)
+    let corpus = "PulseNet: zero KV cache, 1.58-bit ternary Liquid-Delta SSM in native Blood! "
+    let ids = pulsenet.model.bytes_to_ids(corpus)
+
+    let rep = pulsenet.model.train_epochs(mut m, ids, 30, 0.45f32)
+    let qm = m.quantize_ternary()
+    let blob = pulsenet.model.serialize_pnet(qm)
+    let restored_ok = (try pulsenet.model.deserialize_pnet(blob.view_of())).is_ok()
+
+    let prompt_ids = pulsenet.model.bytes_to_ids("PulseNet: ")
+    let fp32_gen = pulsenet.model.ids_to_text(pulsenet.model.generate_fp32(m, prompt_ids, 28))
+    let tern_gen = pulsenet.model.ids_to_text(pulsenet.model.generate_ternary(qm, prompt_ids, 28))
+
+    let params = m.param_count()
+    let fp32_bytes = params * 4
+    let st_bytes = cfg.n_layers * cfg.d_model * cfg.d_model * 4
+
+    if as_json {
+        let out = std.bytes.Bytes.with_capacity(384)
+        out.push_str("{\"engine\":\"pulsenet\",\"arch\":\"Tri-LDS-1.58bit\",\"version\":\"0.1.0\",\"params\":")
+        out.push_u64(params)
+        out.push_str(",\"fp32_bytes\":")
+        out.push_u64(fp32_bytes)
+        out.push_str(",\"pnet_bytes\":")
+        out.push_u64(blob.len())
+        out.push_str(",\"o1_state_bytes\":")
+        out.push_u64(st_bytes)
+        out.push_str(",\"epochs\":")
+        out.push_u64(rep.steps)
+        out.push_str(",\"loss_dropped\":")
+        if rep.final_loss < rep.initial_loss { out.push_str("true") } else { out.push_str("false") }
+        out.push_str(",\"pnet_verified\":")
+        if restored_ok { out.push_str("true") } else { out.push_str("false") }
+        out.push_str(",\"fp32_sample\":")
+        pulsenet.bitlinear.push_json_str(mut out, fp32_gen)
+        out.push_str(",\"ternary_sample\":")
+        pulsenet.bitlinear.push_json_str(mut out, tern_gen)
+        out.push_byte('}')
+        print_line(out.to_str() ?? "{}")?
+        return
+    }
+
+    print_line("PulseNet v0.1.0 (Blood Native) -- 1.58-bit Ternary Liquid-Delta Non-Transformer")?
+    print_line("===============================================================================")?
+    print_line("  Architecture    : Tri-LDS (d=${cfg.d_model}, L=${cfg.n_layers}, params=${params}, O(1) state=${st_bytes} bytes, 0 KV cache)")?
+    print_line("  Live BPTT Train : ${rep.steps} epochs | loss ${rep.initial_loss} -> ${rep.final_loss} | ppl ${rep.initial_ppl} -> ${rep.final_ppl}")?
+    print_line("  1.58-bit .pnet  : FP32 ${fp32_bytes} B -> Ternary .pnet ${blob.len()} B (BLAKE3 verified=${restored_ok})")?
+    print_line("  FP32 Sample     : 'PulseNet: ${fp32_gen}'")?
+    print_line("  1.58-bit Sample : 'PulseNet: ${tern_gen}'")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cmd: str = if args.len() > 0 { args[0] } else { "bench" }
+        let as_json = has_flag(args, "--json")
+        let exit_code: u8 = 0
+
+        let res = try {
+            if cmd == "help" || cmd == "--help" || cmd == "-h" {
+                print_usage()?
+            } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
+                let abi = pulsenet.ffi.pulsenet_version_abi()
+                print_line("pulsenet 0.1.0 (abi=${abi}, Blood native 1.58-bit Liquid-Delta SSM)")?
+            } else if cmd == "train" {
+                if args.len() < 2 {
+                    print_line("Usage: pulsenet train <file> [--epochs 30] [--out model.pnet]")?
+                    exit_code = 1
+                } else {
+                    let in_path = args[1]
+                    let epochs: u64 = 30
+                    let out_path = "model.pnet"
+                    let i: u64 = 2
+                    while i < args.len() {
+                        if args[i] == "--epochs" && i + 1 < args.len() {
+                            epochs = std.num.parse_u64(args[i + 1]) ?? 30
+                            i += 2
+                        } else if args[i] == "--out" && i + 1 < args.len() {
+                            out_path = args[i + 1].clone()
+                            i += 2
+                        } else {
+                            i += 1
+                        }
+                    }
+                    let txt_opt: Option<str> = (try std.sys.Fs.read_text(in_path)).ok()
+                    match txt_opt {
+                        .Some(txt) => {
+                            let cfg = pulsenet.model.PulseConfig { vocab_size: 128, d_model: 24, n_layers: 2, seed: 42 }
+                            let m = pulsenet.model.PulseModel.new(cfg)
+                            let ids = pulsenet.model.bytes_to_ids(txt)
+                            let rep = pulsenet.model.train_epochs(mut m, ids, epochs, 0.4f32)
+                            let qm = m.quantize_ternary()
+                            let saved = pulsenet.model.save_pnet_file(qm, out_path)?
+                            print_line("PulseNet Trained -> ${out_path} (${saved} B 1.58-bit BLAKE3 .pnet | loss ${rep.initial_loss} -> ${rep.final_loss})")?
+                        }
+                        .None => {
+                            print_line("pulsenet: failed to read corpus file `${in_path}`")?
+                            exit_code = 1
+                        }
+                    }
+                }
+            } else if cmd == "generate" {
+                let model_path = "model.pnet"
+                let prompt = "PulseNet"
+                let max_tok: u64 = 48
+                let i: u64 = 1
+                while i < args.len() {
+                    if args[i] == "--model" && i + 1 < args.len() {
+                        model_path = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--prompt" && i + 1 < args.len() {
+                        prompt = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--max-tokens" && i + 1 < args.len() {
+                        max_tok = std.num.parse_u64(args[i + 1]) ?? 48
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                match try pulsenet.model.load_pnet_file(model_path) {
+                    .Ok(qm) => {
+                        let pids = pulsenet.model.bytes_to_ids(prompt)
+                        let gen = pulsenet.model.generate_ternary(qm, pids, max_tok)
+                        print_line("${prompt}${pulsenet.model.ids_to_text(gen)}")?
+                    }
+                    .Err(_) => {
+                        print_line("pulsenet: failed to load verified .pnet checkpoint `${model_path}`")?
+                        exit_code = 1
+                    }
+                }
+            } else if cmd == "serve" {
+                let port: u16 = 8795
+                let d_model: u64 = 24
+                let n_layers: u64 = 2
+                let i: u64 = 1
+                while i < args.len() {
+                    if args[i] == "--port" && i + 1 < args.len() {
+                        port = (std.num.parse_u64(args[i + 1]) ?? 8795).to_u16()
+                        i += 2
+                    } else if args[i] == "--d-model" && i + 1 < args.len() {
+                        d_model = std.num.max(8u64, std.num.parse_u64(args[i + 1]) ?? 24)
+                        i += 2
+                    } else if args[i] == "--layers" && i + 1 < args.len() {
+                        n_layers = std.num.max(1u64, std.num.parse_u64(args[i + 1]) ?? 2)
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                let cfg = pulsenet.model.PulseConfig { vocab_size: 128, d_model, n_layers, seed: 42 }
+                let srv = pulsenet.server.PulseServer.new(cfg)
+                pulsenet.server.serve_http(mut srv, port)?
+            } else {
+                run_bench(as_json)?
+            }
+        } catch {
+            _e => {
+                std.sys.Stdio.eprintln("pulsenet error")
+                return 1
+            }
+        }
+        let _ = res
+        exit_code
+    }
+}

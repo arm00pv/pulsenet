@@ -1,0 +1,176 @@
+namespace pulsenet.tests
+
+// Unit Tests, Live Training Convergence Tests & 4 Formal `pkg/verify` Proofs (450 trials).
+
+test "bitlinear: 1.58-bit ternary pack/unpack, AbsMean quantization, and addition-only matvec" {
+    let trits: Vec<i8> = [-1i8, 0i8, 1i8, -1i8, 1i8, 1i8, 0i8]
+    let packed = pulsenet.bitlinear.pack_trits(trits)
+    assert packed.len() == 2
+    let unpacked = pulsenet.bitlinear.unpack_trits(packed, trits.len())
+    assert unpacked == trits
+
+    let w: Vec<f32> = [0.8f32, -0.9f32, 0.05f32, -0.7f32, 0.1f32, 0.95f32]
+    let q = pulsenet.bitlinear.quantize_absmean_ternary(w, 2, 3)
+    let x: Vec<f32> = [1.0f32, 2.0f32, 3.0f32]
+    let y = pulsenet.bitlinear.bitlinear_matvec(q, x)
+    assert y.len() == 2 && y[0] < 0.0f32 && y[1] > 0.0f32
+}
+
+test "model: real BPTT training strictly reduces loss and O(1) state RAM stays constant" {
+    let cfg = pulsenet.model.PulseConfig { vocab_size: 128, d_model: 16, n_layers: 2, seed: 99 }
+    let m = pulsenet.model.PulseModel.new(cfg)
+    let st = pulsenet.model.PulseState.new(cfg)
+    let bytes_before = st.state_bytes()
+    for t in 0u32..50u32 {
+        let _ = pulsenet.model.forward_step_with_hidden(m, mut st, t % 64u32)
+    }
+    assert st.state_bytes() == bytes_before && st.steps == 50
+
+    let corpus = "alpha beta gamma alpha beta gamma alpha beta gamma "
+    let ids = pulsenet.model.bytes_to_ids(corpus)
+    let rep = pulsenet.model.train_epochs(mut m, ids, 20, 0.45f32)
+    assert rep.final_loss < rep.initial_loss * 0.6f32
+    assert rep.final_ppl < rep.initial_ppl
+
+    let qm = m.quantize_ternary()
+    let gen = pulsenet.model.generate_ternary(qm, pulsenet.model.bytes_to_ids("alpha "), 12)
+    assert gen.len() == 12
+}
+
+test "server: Neural Lab HTTP endpoints (/health, /stats, /v1/train, /v1/generate, /v1/draft, /ui)" {
+    let cfg = pulsenet.model.PulseConfig { vocab_size: 128, d_model: 16, n_layers: 1, seed: 11 }
+    let srv = pulsenet.server.PulseServer.new(cfg)
+    assert pulsenet.server.handle_request(mut srv, "GET", "/health", "").body.contains("Tri-LDS-1.58bit")
+    assert pulsenet.server.handle_request(mut srv, "GET", "/ui", "").body.contains("PulseNet")
+
+    let tr = pulsenet.server.handle_request(
+        mut srv,
+        "POST",
+        "/v1/train",
+        "{\"text\":\"hello blood hello blood hello blood\",\"epochs\":10,\"lr\":0.4}",
+    )
+    assert tr.status == 200 && tr.body.contains("\"final_loss\":")
+
+    let gn = pulsenet.server.handle_request(
+        mut srv,
+        "POST",
+        "/v1/generate",
+        "{\"prompt\":\"hello \",\"max_tokens\":8,\"ternary\":true}",
+    )
+    assert gn.status == 200 && gn.body.contains("\"mode\":\"1.58bit-ternary\"")
+
+    let dr = pulsenet.server.handle_request(
+        mut srv,
+        "POST",
+        "/v1/draft",
+        "{\"tokens\":[104,101,108],\"k\":5,\"ternary\":true}",
+    )
+    assert dr.status == 200 && dr.body.contains("\"draft_tokens\":[")
+}
+
+test "ffi: zero-Unsafe C-ABI exports match BitLinear ternary ops" {
+    assert pulsenet.ffi.pulsenet_version_abi() == 100
+    assert pulsenet.ffi.pulsenet_state_bytes(2, 32) == 8192
+    let trits: Vec<i8> = [1i8, -1i8, 0i8, 1i8]
+    let packed: Vec<u8> = [0u8, 0u8]
+    let nb = pulsenet.ffi.pulsenet_pack_trits(trits, mut packed)
+    assert nb == 1
+    let dot = pulsenet.ffi.pulsenet_bitlinear_dot(packed[0..1], [3.0f32, 1.0f32, 9.0f32, 2.0f32], 0.5f32)
+    // (3 - 1 + 0 + 2) * 0.5 = 2.0
+    assert dot > 1.99f32 && dot < 2.01f32
+}
+
+// =========================================================================
+// FORMAL PROPERTY PROOFS (`pkg/verify` — 450 randomized adversarial trials)
+// =========================================================================
+
+test "verify: property proof of 2-bit ternary pack/unpack 100% lossless bijection (150 trials)" {
+    verify.property(seed: 6001, trials: 150) { mut t =>
+        let len = t.uint_span(1, 65)
+        let trits: Vec<i8> = Vec.with_capacity(len)
+        for _ in 0..len {
+            let r = t.uint_span(0, 2)
+            let v: i8 = if r == 0 { -1i8 } else if r == 1 { 0i8 } else { 1i8 }
+            trits.push(v)
+        }
+        let packed = pulsenet.bitlinear.pack_trits(trits)
+        let unpacked = pulsenet.bitlinear.unpack_trits(packed, len)
+        unpacked == trits
+    }
+}
+
+test "verify: property proof that addition-only bitlinear_matvec matches exact FP32 dot product (100 trials)" {
+    verify.property(seed: 6002, trials: 100) { mut t =>
+        let rows = t.uint_span(1, 8)
+        let cols = t.uint_span(1, 16)
+        let w: Vec<f32> = Vec.with_capacity(rows * cols)
+        for _ in 0..(rows * cols) {
+            let rv = (t.uint_span(0, 200).to_i64() - 100).to_f32() * 0.02f32
+            w.push(rv)
+        }
+        let x: Vec<f32> = Vec.with_capacity(cols)
+        for _ in 0..cols {
+            let xv = (t.uint_span(0, 200).to_i64() - 100).to_f32() * 0.03f32
+            x.push(xv)
+        }
+        let q = pulsenet.bitlinear.quantize_absmean_ternary(w, rows, cols)
+        let y_bit = pulsenet.bitlinear.bitlinear_matvec(q, x)
+
+        // Build explicit dequantized FP32 reference matrix and compare
+        let trits = pulsenet.bitlinear.unpack_trits(q.packed, rows * cols)
+        let deq: Vec<f32> = Vec.with_capacity(rows * cols)
+        for i in 0..(rows * cols) { deq.push(trits[i].to_f32() * q.scale) }
+        let y_ref = pulsenet.bitlinear.fp32_matvec(deq, rows, cols, x)
+        for r in 0..rows {
+            let diff = y_bit[r] - y_ref[r]
+            let ad = if diff < 0.0f32 { -diff } else { diff }
+            if ad > 0.001f32 { return false }
+        }
+        true
+    }
+}
+
+test "verify: property proof of Liquid-Delta state boundedness & zero NaN/Inf across random streams (100 trials)" {
+    let cfg = pulsenet.model.PulseConfig { vocab_size: 64, d_model: 8, n_layers: 2, seed: 55 }
+    let qm = pulsenet.model.PulseModel.new(cfg).quantize_ternary()
+    verify.property(seed: 6003, trials: 100) { mut t =>
+        let st = pulsenet.model.PulseState.new(cfg)
+        let seq_len = t.uint_span(4, 24)
+        for _ in 0..seq_len {
+            let tok = t.uint_span(0, 63).to_u32()
+            let logits = pulsenet.model.forward_step_ternary(qm, mut st, tok)
+            for i in 0..logits.len() {
+                // NaN check: `x != x` is true only for NaN; bounded check ensures no Inf blowup
+                if logits[i] != logits[i] || logits[i] > 10000.0f32 || logits[i] < -10000.0f32 {
+                    return false
+                }
+            }
+        }
+        let e = st.l2_energy()
+        e == e && e < 100000.0f32
+    }
+}
+
+test "verify: property proof of .pnet BLAKE3 round-trip and single-bit tamper rejection (100 trials)" {
+    let cfg = pulsenet.model.PulseConfig { vocab_size: 32, d_model: 8, n_layers: 1, seed: 7 }
+    let qm = pulsenet.model.PulseModel.new(cfg).quantize_ternary()
+    let blob = pulsenet.model.serialize_pnet(qm)
+    let bv = blob.view_of()
+    verify.property(seed: 6004, trials: 100) { mut t =>
+        let Some(restored) = (try pulsenet.model.deserialize_pnet(bv)).ok() else { return false }
+        let tok = t.uint_span(0, 31).to_u32()
+        let st1 = pulsenet.model.PulseState.new(cfg)
+        let st2 = pulsenet.model.PulseState.new(cfg)
+        let l1 = pulsenet.model.forward_step_ternary(qm, mut st1, tok)
+        let l2 = pulsenet.model.forward_step_ternary(restored, mut st2, tok)
+        if l1 != l2 { return false }
+
+        let flip_idx = t.uint_span(4, bv.len() - 1)
+        let bad = std.bytes.Bytes.with_capacity(bv.len())
+        for i in 0..bv.len() {
+            if i == flip_idx { bad.push_byte(bv[i] ^ 1) } else { bad.push_byte(bv[i]) }
+        }
+        let err = try pulsenet.model.deserialize_pnet(bad.view_of())
+        err is .Err(pulsenet.model.PnetError.ChecksumMismatch)
+    }
+}

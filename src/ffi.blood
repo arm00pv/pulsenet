@@ -1,0 +1,47 @@
+namespace pulsenet.ffi
+
+// Zero-`std.Unsafe` C-ABI Exports for PulseNet (`pulsenet.dll` / `libpulsenet.so` / `libpulsenet.dylib`).
+
+@export("pulsenet_version_abi")
+pub fn pulsenet_version_abi() -> u32 {
+    100
+}
+
+@export("pulsenet_state_bytes")
+pub fn pulsenet_state_bytes(n_layers: u64, d_model: u64) -> u64 {
+    n_layers * d_model * d_model * 4
+}
+
+@export("pulsenet_pack_trits")
+pub fn pulsenet_pack_trits(trits: [i8], mut out_bytes: [u8]) -> u64 {
+    let packed = pulsenet.bitlinear.pack_trits(trits)
+    let n = std.num.min(packed.len(), out_bytes.len())
+    for i in 0..n {
+        out_bytes[i] = packed[i]
+    }
+    n
+}
+
+@export("pulsenet_unpack_trits")
+pub fn pulsenet_unpack_trits(packed: [u8], count: u64, mut out_trits: [i8]) -> u64 {
+    let trits = pulsenet.bitlinear.unpack_trits(packed, count)
+    let n = std.num.min(trits.len(), out_trits.len())
+    for i in 0..n {
+        out_trits[i] = trits[i]
+    }
+    n
+}
+
+/// Addition/subtraction-only 1.58-bit ternary dot product (ZERO multiplies in the inner loop!).
+@export("pulsenet_bitlinear_dot")
+pub fn pulsenet_bitlinear_dot(packed_row: [u8], x: [f32], scale: f32) -> f32 {
+    let acc: f32 = 0.0f32
+    for c in 0..x.len() {
+        let byte_idx = c / 4
+        let shift = ((c % 4) * 2).to_u8()
+        let code = if byte_idx < packed_row.len() { (packed_row[byte_idx] >> shift) & 0x03u8 } else { 0u8 }
+        if code == 1u8 { acc += x[c] }
+        else if code == 2u8 { acc -= x[c] }
+    }
+    acc * scale
+}
