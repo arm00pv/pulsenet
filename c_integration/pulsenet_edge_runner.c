@@ -9,12 +9,30 @@
  */
 
 #include <math.h>
+#ifndef _WIN32
 #include <pthread.h>
+#include <time.h>
+#else
+#include <windows.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
+
+static double now_ms(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq = {0};
+    LARGE_INTEGER ctr;
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&ctr);
+    return (double)ctr.QuadPart * 1000.0 / (double)freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+#endif
+}
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
@@ -79,6 +97,7 @@ typedef struct {
     uint32_t total_rows;
 } MatvecJob;
 
+#ifndef _WIN32
 static pthread_t g_workers[MAX_THREADS];
 static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv_start = PTHREAD_COND_INITIALIZER;
@@ -86,8 +105,9 @@ static pthread_cond_t g_cv_done = PTHREAD_COND_INITIALIZER;
 static MatvecJob g_job;
 static uint64_t g_gen = 0;
 static int g_active_workers = 0;
-static int g_num_threads = 1;
 static int g_stop = 0;
+#endif
+static int g_num_threads = 1;
 
 /* Fast 4-weight-per-byte LUT + unrolled addition/subtraction-only BitLinear inner loop */
 static void bitlinear_rows(const TernaryMatrix *m, const float *x, float *out, uint32_t r0, uint32_t r1) {
@@ -219,6 +239,7 @@ static void int8_rows(const Int8Matrix *m, const float *x, float *out, uint32_t 
     }
 }
 
+#ifndef _WIN32
 static void *worker_loop(void *arg) {
     int tid = (int)(intptr_t)arg;
     uint64_t my_gen = 0;
@@ -311,6 +332,12 @@ static void int8_matvec(const Int8Matrix *m, const float *x, float *out) {
     while (g_active_workers > 0) pthread_cond_wait(&g_cv_done, &g_mtx);
     pthread_mutex_unlock(&g_mtx);
 }
+#else
+static void pool_init(int nthreads) { (void)nthreads; g_num_threads = 1; }
+static void pool_shutdown(void) {}
+static void bitlinear_matvec(const TernaryMatrix *m, const float *x, float *out) { bitlinear_rows(m, x, out, 0, m->rows); }
+static void int8_matvec(const Int8Matrix *m, const float *x, float *out) { int8_rows(m, x, out, 0, m->rows); }
+#endif
 
 /* =========================================================================
  * Binary Loaders (`.btok v1` & `.pnet v2/v3`)
@@ -640,11 +667,9 @@ int main(int argc, char **argv) {
 
     if (embed_mode) {
         float *ea = (float *)malloc((size_t)m.d_model * sizeof(float));
-        struct timespec t0, t1;
-        clock_gettime(CLOCK_MONOTONIC, &t0);
+        double t0 = now_ms();
         size_t n_a = embed_text_vec(&m, &btok, has_btok, prompt, state, state_n, ea, scratch);
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        double ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+        double ms = now_ms() - t0;
         if (compare_txt) {
             float *eb = (float *)malloc((size_t)m.d_model * sizeof(float));
             size_t n_b = embed_text_vec(&m, &btok, has_btok, compare_txt, state, state_n, eb, scratch);
@@ -667,8 +692,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    double t0 = now_ms();
     uint32_t next_tok = 0;
     size_t plen = strlen(prompt);
     uint32_t *pids = (uint32_t *)malloc((plen + 1) * sizeof(uint32_t));
@@ -690,11 +714,10 @@ int main(int argc, char **argv) {
         }
         next_tok = forward_step(&m, state, next_tok, logits, scratch);
     }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+    double ms = now_ms() - t0;
     double tps = (double)(p_tok_n + (size_t)max_tok) / (ms / 1000.0);
-    printf("\n\n[PulseNet Edge C11 v0.8.0 %s %dT] d=%u L=%u H=%u d_ff=%u | vocab=%u (%s) | O(1) state=%zu B (0 KV cache) | %.1f ms (%.1f tok/s)\n",
-           PULSENET_HAS_NEON ? "NEON" : "SCALAR", g_num_threads,
+    printf("\n\n[PulseNet Edge C11 v1.0.0 %s %dT] d=%u L=%u H=%u d_ff=%u | vocab=%u (%s) | O(1) state=%zu B (0 KV cache) | %.1f ms (%.1f tok/s)\n",
+           PULSENET_HAS_NEON ? "NEON" : (PULSENET_HAS_AVX2 ? "AVX2" : "SCALAR"), g_num_threads,
            m.d_model, m.n_layers, m.n_heads, m.d_ff, m.vocab_size,
            has_btok ? "BloodTok BPE" : "byte", state_n * sizeof(float), ms, tps);
     pool_shutdown();
