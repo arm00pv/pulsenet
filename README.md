@@ -1,8 +1,21 @@
-# PulseNet (`v0.6.0`) — Hybrid 1.58-bit Liquid-Delta AI, Learned Neural FSQ Codecs, Persistent `.pstate` & SeqKD Distillation
+# PulseNet (`v0.8.0`) — 1.58-bit Non-Transformer Specialist Family (Code, Vision, Audio), ARM NEON Edge & Static NPU/GPU ONNX
 
-**100% Native [Blood](https://blood-lang.org/) (`v0.0.24`)** • **Hybrid `Tri-LDS v5` + Chunkwise Parallel Scan** • **Learned `.pcodec v1` & Persistent `.pstate v1` Online Memory** • **30B Ollama SeqKD -> Raspberry Pi 4 ARM64 Pipeline** • **Zero `std.Unsafe`** • **Formally Verified (`pkg/verify`, 1,200 trials)**
+**100% Native [Blood](https://blood-lang.org/) (`v0.0.24`)** • **`69–385+ tok/s` on Raspberry Pi 4 NEON** • **BloodTok `.btok` BPE + Learned `.pcodec v1` + Persistent `.pstate v1`** • **Static-Shape NPU/GPU ONNX Exporter** • **Zero `std.Unsafe`** • **Formally Verified (`pkg/verify`, 1,300 trials)**
 
 PulseNet (**Tri-LDS v3/v4**) is Pillar #5 of the native Blood AI stack alongside **[ZapD](https://github.com/arm00pv/zapd)**, **[VaultIR](https://github.com/arm00pv/vaultir)**, **[CageMCP](https://github.com/arm00pv/cagemcp)**, and **[BloodTok](https://github.com/arm00pv/bloodtok)**.
+
+## What's New in `v0.8.0` (PulseNet Specialist Trilogy + `18.6×` ARM NEON Pi 4 Speedup + Static NPU/GPU ONNX)
+- **PulseNet Edge Specialist Trilogy (All `0` KV Cache, Bit-Exact Across AMD RX 9060 XT, Windows & Raspberry Pi 4):**
+
+| Specialist Model | Params | `.pnet v3` Size | `O(1)` State | Raspberry Pi 4 (NEON 4T) | Capability / Verification |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **`Pulse-Code-21M`** | 20,973,568 | **9.52 MiB** | 768 KB | **`69.0 subword tok/s`** (`18.6×` speedup) | `BloodTok` 2k BPE + `muse-glimmer-1.5:30b` SeqKD + live `ZapD` `/v1/draft` |
+| **`Pulse-Code-8M`** | 7,865,344 | **3.57 MiB** | 384 KB | **`158.3 subword tok/s`** (`16.2×` speedup) | `BloodTok` 1k BPE Blood/Systems code drafting |
+| **`Pulse-VL-3M`** | 3,520,728 | **3.34 MiB** | 96 KB | **`385.6 tok/s`** (`57 ms`) | `192×` native Blood RGB YCbCr FSQ (`100.0%` held-out RGB accuracy) |
+| **`Pulse-Audio-3M`** | 3,520,728 | **3.34 MiB** | 96 KB | **`~385 tok/s`** | `320×` native Blood 50 Hz sqrt-freq Audio FSQ (`python/train_pulse_audio_rx9060xt.py`) |
+
+- **ARM64 NEON SIMD + 4-Core Persistent Thread Pool (`c_integration/pulsenet_edge_runner.c`, `71 KiB` C11 binary):** Native `BloodTok` `.btok` subword encoder/decoder + 4-way NEON BitLinear/Int8 matvec.
+- **Static-Shape NPU/GPU ONNX Exporter (`python/export_pulsenet_onnx.py`):** Exports fixed-shape `(token_id, state_in) -> (logits, state_out)` graphs with **zero dynamic KV-cache shapes** for DirectML, ROCm, CUDA, CoreML, and Intel/AMD/Qualcomm NPUs.
 
 ## What's New in `v0.6.0` (Persistent `.pstate v1` Online Memory + Hybrid `Tri-LDS v5` + Chunkwise Parallel Scan + 30B SeqKD)
 - **Persistent BLAKE3 `.pstate v1` Liquid Online Memory (`src/model.blood`):** Save & reload `O(1)` fast-weight state `S_t` across restarts (`pulsenet generate --state-in mem.pstate --state-out mem.pstate`, `GET /v1/state/info`, `POST /v1/state/reset`) — formally proven bit-exact across interrupted streams via `pkg/verify` (**1,200 total trials**!).
