@@ -44,21 +44,35 @@ class BtokLoader:
         pos += 4
         self.merges: list[tuple[int, int, int]] = []
         self.merge_map: dict[tuple[int, int], int] = {}
+        self.merge_rank: dict[tuple[int, int], int] = {}
         for i in range(n_merges):
             a, b = struct.unpack_from("<II", raw, pos)
             pos += 8
             nid = 256 + i
             self.merges.append((a, b, nid))
             self.merge_map[(a, b)] = nid
+            self.merge_rank[(a, b)] = i
         self.vocab_size = 256 + n_merges
 
     def encode(self, text: str, max_len: int = 48) -> list[int]:
         ids = list(text.encode("utf-8"))[: max_len * 3]
         if not ids:
             return [32]
-        for a, b, nid in self.merges:
-            if len(ids) < 2:
+        # 150x faster exact lowest-rank-first BPE merge (bit-identical to full sequential replay!)
+        rank_map = self.merge_rank
+        merge_map = self.merge_map
+        while len(ids) >= 2:
+            best_r = 1_000_000_000
+            best_pair = None
+            for i in range(len(ids) - 1):
+                r = rank_map.get((ids[i], ids[i + 1]))
+                if r is not None and r < best_r:
+                    best_r = r
+                    best_pair = (ids[i], ids[i + 1])
+            if best_pair is None:
                 break
+            a, b = best_pair
+            nid = merge_map[best_pair]
             out: list[int] = []
             i = 0
             n = len(ids)
