@@ -13,6 +13,7 @@ Metrics: Official `NDCG@10`, `MRR@10`, `Recall@1`, `Recall@5`, and query latency
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import re
@@ -151,7 +152,12 @@ def calibrated_hybrid(bm25: np.ndarray, dense: np.ndarray, w_dense: float = 0.45
 
 
 def main() -> None:
-    embed_url = "http://127.0.0.1:8797/v1/embeddings"
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8797)
+    ap.add_argument("--label", default="Pulse-Embed-v2.3")
+    ap.add_argument("--dims", type=int, default=256)
+    args = ap.parse_args()
+    embed_url = f"http://127.0.0.1:{args.port}/v1/embeddings"
     doc_texts: List[str] = []
     doc_files: List[str] = []
     for repo in REPOS:
@@ -176,11 +182,11 @@ def main() -> None:
     bm25_ms = (time.perf_counter() - t0) * 1000.0
 
     t1 = time.perf_counter()
-    d_embs = np.stack([embed_via_http(embed_url, d, dims=256) for d in doc_texts], axis=0)
+    d_embs = np.stack([embed_via_http(embed_url, d, dims=args.dims) for d in doc_texts], axis=0)
     idx_s = time.perf_counter() - t1
 
     t2 = time.perf_counter()
-    q_embs = np.stack([embed_via_http(embed_url, f"search_query: {q}", dims=256) for q in q_texts], axis=0)
+    q_embs = np.stack([embed_via_http(embed_url, f"search_query: {q}", dims=args.dims) for q in q_texts], axis=0)
     q_ms = ((time.perf_counter() - t2) * 1000.0) / len(q_texts)
 
     dense_mat = q_embs @ d_embs.T
@@ -190,12 +196,12 @@ def main() -> None:
     d_ndcg, d_mrr, d_r1, d_r5 = eval_scores(dense_mat, doc_files, CODE_QUERIES)
     h_ndcg, h_mrr, h_r1, h_r5 = eval_scores(hyb_mat, doc_files, CODE_QUERIES)
 
-    print(f"\n[Latency] Indexed {len(doc_texts)} chunks in {idx_s:.1f}s | Avg neural 256-D MRL query: {q_ms:.1f} ms | BM25 total: {bm25_ms:.1f} ms\n")
+    print(f"\n[Latency] Indexed {len(doc_texts)} chunks in {idx_s:.1f}s | Avg neural {args.dims}-D MRL query: {q_ms:.1f} ms | BM25 total: {bm25_ms:.1f} ms\n")
     print("| Retrieval Engine (5 Real BloodStack Repos, 36 IDE Queries) | NDCG@10 | MRR@10 | Recall@1 | Recall@5 |")
     print("| :--- | ---: | ---: | ---: | ---: |")
     print(f"| VaultIR Code-Aware Okapi BM25 Only | {b_ndcg:.2f} | {b_mrr:.2f} | {b_r1:.1f}% | {b_r5:.1f}% |")
-    print(f"| Pulse-Embed-v2.3 Dense (21.8 MiB, 256-D MRL) | {d_ndcg:.2f} | {d_mrr:.2f} | {d_r1:.1f}% | {d_r5:.1f}% |")
-    print(f"| **Pure-Blood Calibrated Hybrid (`VaultIR v0.5` + `Pulse-Embed-v2.3`)** | **{h_ndcg:.2f}** | **{h_mrr:.2f}** | **{h_r1:.1f}%** | **{h_r5:.1f}%** |")
+    print(f"| {args.label} Dense (21.8 MiB, {args.dims}-D MRL) | {d_ndcg:.2f} | {d_mrr:.2f} | {d_r1:.1f}% | {d_r5:.1f}% |")
+    print(f"| **Pure-Blood Calibrated Hybrid (`VaultIR v0.5` + `{args.label}`)** | **{h_ndcg:.2f}** | **{h_mrr:.2f}** | **{h_r1:.1f}%** | **{h_r5:.1f}%** |")
 
 
 if __name__ == "__main__":
