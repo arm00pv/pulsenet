@@ -4,3 +4,4 @@ dist/
 __pycache__/
 *.pyc
 python/code_corpus/
+python/code_corpus_v2/

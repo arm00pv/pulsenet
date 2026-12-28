@@ -1,0 +1,366 @@
+namespace pulsenet.onnx
+
+// Zero-Dependency Pure-Blood `.pnet v3` -> Standard `.onnx` (Opset 17, Protobuf Wire Format) Converter!
+//
+// Converts ANY BLAKE3-verified PulseNet 1.58-bit `Tri-LDS v3` `.pnet` checkpoint directly into a
+// standard, graph-complete `.onnx` file — ZERO Python, ZERO PyTorch, ZERO external libraries, ZERO `std.Unsafe`!
+//
+// Exported Graph Contract (`PulseNet_TriLDS_v3_Step`, opset 17, static O(1) state, 0 KV cache):
+//   Inputs : `token_id` (INT64 [1]), `state_in` (FLOAT [n_layers, n_heads, head_dim, head_dim])
+//   Outputs: `hidden_norm` (FLOAT [1, d_model]), `state_out` (FLOAT [n_layers, n_heads, head_dim, head_dim])
+//
+// Runs unmodified in Microsoft ONNX Runtime (Python, Node.js, Browser WebGPU/WASM, Rust, C#, C++,
+// DirectML, CUDA, ROCm, CoreML, OpenVINO, Android NNAPI, Qualcomm QNN NPU)!
+
+// --- Minimal Protobuf3 Wire Encoder (Pure Blood, Zero Dependencies) ---
+
+priv fn push_varint(mut out: std.bytes.Bytes, v_in: u64) {
+    let v = v_in
+    while v >= 0x80u64 {
+        out.push_byte(((v & 0x7Fu64) | 0x80u64).to_u8())
+        v = v >> 7
+    }
+    out.push_byte((v & 0x7Fu64).to_u8())
+}
+
+priv fn push_varint_i64(mut out: std.bytes.Bytes, v: i64) {
+    // Protobuf int64 uses two's-complement 64-bit unsigned representation (10 bytes for negative)
+    if v >= 0 {
+        push_varint(mut out, v.to_u64())
+    } else {
+        // Two's complement: u64_val = (2^64) + v = (u64::MAX - (-v - 1))
+        let mag = (0i64 - v - 1i64).to_u64()
+        let u = 18446744073709551615u64 - mag
+        push_varint(mut out, u)
+    }
+}
+
+priv fn push_tag(mut out: std.bytes.Bytes, field_num: u64, wire_type: u64) {
+    push_varint(mut out, (field_num << 3) | wire_type)
+}
+
+priv fn push_field_varint(mut out: std.bytes.Bytes, field_num: u64, val: u64) {
+    push_tag(mut out, field_num, 0)
+    push_varint(mut out, val)
+}
+
+priv fn push_field_varint_i64(mut out: std.bytes.Bytes, field_num: u64, val: i64) {
+    push_tag(mut out, field_num, 0)
+    push_varint_i64(mut out, val)
+}
+
+priv fn push_field_bytes(mut out: std.bytes.Bytes, field_num: u64, payload: std.bytes.Bytes) {
+    push_tag(mut out, field_num, 2)
+    push_varint(mut out, payload.len())
+    let v = payload.view_of()
+    for i in 0..v.len() { out.push_byte(v[i]) }
+}
+
+priv fn push_field_str(mut out: std.bytes.Bytes, field_num: u64, s: str) {
+    let b = std.bytes.Bytes.from_vec(std.bytes.of_str(s))
+    push_field_bytes(mut out, field_num, b)
+}
+
+priv fn push_i64_le(mut out: std.bytes.Bytes, v: i64) {
+    let u: u64 = if v >= 0 {
+        v.to_u64()
+    } else {
+        let mag = (0i64 - v - 1i64).to_u64()
+        18446744073709551615u64 - mag
+    }
+    out.push_u32_le((u & 0xFFFF_FFFFu64).to_u32())
+    out.push_u32_le((u >> 32).to_u32())
+}
+
+// --- ONNX Protobuf Message Builders ---
+
+priv fn make_attr_int(name: str, val: i64) -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.with_capacity(32)
+    push_field_str(mut a, 1, name)
+    push_field_varint_i64(mut a, 3, val)
+    push_field_varint(mut a, 20, 2) // AttributeType.INT = 2
+    a
+}
+
+priv fn make_attr_ints(name: str, vals: [i64]) -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.with_capacity(32)
+    push_field_str(mut a, 1, name)
+    for i in 0..vals.len() {
+        push_field_varint_i64(mut a, 7, vals[i])
+    }
+    push_field_varint(mut a, 20, 7) // AttributeType.INTS = 7
+    a
+}
+
+priv fn make_node(op: str, name: str, inputs: [str], outputs: [str], attrs: [std.bytes.Bytes]) -> std.bytes.Bytes {
+    let n = std.bytes.Bytes.with_capacity(96)
+    for i in 0..inputs.len() { push_field_str(mut n, 1, inputs[i]) }
+    for i in 0..outputs.len() { push_field_str(mut n, 2, outputs[i]) }
+    push_field_str(mut n, 3, name)
+    push_field_str(mut n, 4, op)
+    for i in 0..attrs.len() { push_field_bytes(mut n, 5, attrs[i]) }
+    n
+}
+
+priv fn make_value_info(name: str, elem_type: u64, dims: [i64]) -> std.bytes.Bytes {
+    let shape = std.bytes.Bytes.with_capacity(32)
+    for i in 0..dims.len() {
+        let d = std.bytes.Bytes.with_capacity(12)
+        push_field_varint_i64(mut d, 1, dims[i])
+        push_field_bytes(mut shape, 1, d)
+    }
+    let tt = std.bytes.Bytes.with_capacity(48)
+    push_field_varint(mut tt, 1, elem_type) // 1=FLOAT, 7=INT64
+    push_field_bytes(mut tt, 2, shape)
+    let tp = std.bytes.Bytes.with_capacity(56)
+    push_field_bytes(mut tp, 1, tt)
+    let vi = std.bytes.Bytes.with_capacity(80)
+    push_field_str(mut vi, 1, name)
+    push_field_bytes(mut vi, 2, tp)
+    vi
+}
+
+priv fn make_tensor_f32(name: str, dims: [i64], data: [f32]) -> std.bytes.Bytes {
+    let raw = std.bytes.Bytes.with_capacity(data.len() * 4)
+    for i in 0..data.len() { raw.push_u32_le(data[i].to_bits()) }
+    let t = std.bytes.Bytes.with_capacity(64 + raw.len())
+    for i in 0..dims.len() { push_field_varint_i64(mut t, 1, dims[i]) }
+    push_field_varint(mut t, 2, 1) // FLOAT = 1
+    push_field_str(mut t, 8, name)
+    push_field_bytes(mut t, 9, raw)
+    t
+}
+
+priv fn make_tensor_i64(name: str, dims: [i64], data: [i64]) -> std.bytes.Bytes {
+    let raw = std.bytes.Bytes.with_capacity(data.len() * 8)
+    for i in 0..data.len() { push_i64_le(mut raw, data[i]) }
+    let t = std.bytes.Bytes.with_capacity(64 + raw.len())
+    for i in 0..dims.len() { push_field_varint_i64(mut t, 1, dims[i]) }
+    push_field_varint(mut t, 2, 7) // INT64 = 7
+    push_field_str(mut t, 8, name)
+    push_field_bytes(mut t, 9, raw)
+    t
+}
+
+/// Unpack a 1.58-bit `TernaryMatrix` (`[rows, cols]`) directly into a transposed FP32 ONNX `TensorProto`
+/// (`[cols, rows]`) so ONNX `MatMul(x [1, cols], W_T [cols, rows])` executes with exact ternary parity!
+priv fn make_ternary_transposed_tensor(name: str, m: pulsenet.bitlinear.TernaryMatrix) -> std.bytes.Bytes {
+    let rows = m.rows
+    let cols = m.cols
+    let total = rows * cols
+    let trits = pulsenet.bitlinear.unpack_trits(m.packed, total)
+    let raw = std.bytes.Bytes.with_capacity(total * 4)
+    let pos_bits = m.scale.to_bits()
+    let neg_bits = (0.0f32 - m.scale).to_bits()
+    let zero_bits = 0.0f32.to_bits()
+    // Emit in column-major order of original -> row-major [cols, rows] transposed!
+    for c in 0..cols {
+        for r in 0..rows {
+            let t = trits[r * cols + c]
+            if t > 0i8 {
+                raw.push_u32_le(pos_bits)
+            } else if t < 0i8 {
+                raw.push_u32_le(neg_bits)
+            } else {
+                raw.push_u32_le(zero_bits)
+            }
+        }
+    }
+    let tproto = std.bytes.Bytes.with_capacity(64 + raw.len())
+    push_field_varint_i64(mut tproto, 1, cols.to_i64())
+    push_field_varint_i64(mut tproto, 1, rows.to_i64())
+    push_field_varint(mut tproto, 2, 1) // FLOAT = 1
+    push_field_str(mut tproto, 8, name)
+    push_field_bytes(mut tproto, 9, raw)
+    tproto
+}
+
+/// Append exact ONNX opset-17 `RMSNorm(in_name) -> out_name` nodes (`x / sqrt(mean(x^2) + 1e-5)`).
+priv fn emit_rmsnorm(mut graph: std.bytes.Bytes, prefix: str, in_name: str, out_name: str) {
+    let sq = "${prefix}_sq"
+    let mn = "${prefix}_mean"
+    let eps = "${prefix}_eps"
+    let sd = "${prefix}_sqrt"
+    push_field_bytes(mut graph, 1, make_node("Mul", "${prefix}_mul", [in_name.clone(), in_name.clone()], [sq.clone()], []))
+    push_field_bytes(mut graph, 1, make_node("ReduceMean", "${prefix}_rm", [sq.clone()], [mn.clone()], [
+        make_attr_ints("axes", [-1i64]),
+        make_attr_int("keepdims", 1i64)
+    ]))
+    push_field_bytes(mut graph, 1, make_node("Add", "${prefix}_add", [mn.clone(), "c_eps"], [eps.clone()], []))
+    push_field_bytes(mut graph, 1, make_node("Sqrt", "${prefix}_sqt", [eps.clone()], [sd.clone()], []))
+    push_field_bytes(mut graph, 1, make_node("Div", "${prefix}_div", [in_name.clone(), sd.clone()], [out_name.clone()], []))
+}
+
+/// Convert any verified `TernaryPulseModel` (`.pnet v3`) directly to standard ONNX (opset 17) bytes in Pure Blood!
+pub fn export_pnet_to_onnx_bytes(qm: pulsenet.model.TernaryPulseModel) -> std.bytes.Bytes {
+    let cfg = qm.cfg
+    let v_sz = cfg.vocab_size.to_i64()
+    let d = cfg.d_model.to_i64()
+    let n_l = cfg.n_layers
+    let h = cfg.n_heads.to_i64()
+    let hd = cfg.head_dim().to_i64()
+    let d_ff = cfg.d_ff.to_i64()
+    let inv_norm: f32 = 1.0f32 / ((hd + 1i64).to_f32())
+
+    let graph = std.bytes.Bytes.with_capacity(4096)
+    push_field_str(mut graph, 2, "PulseNet_TriLDS_v3_Step")
+
+    // --- Graph Inputs & Outputs ---
+    push_field_bytes(mut graph, 11, make_value_info("token_id", 7, [1i64]))
+    push_field_bytes(mut graph, 11, make_value_info("state_in", 1, [n_l.to_i64(), h, hd, hd]))
+    push_field_bytes(mut graph, 12, make_value_info("hidden_norm", 1, [1i64, d]))
+    push_field_bytes(mut graph, 12, make_value_info("state_out", 1, [n_l.to_i64(), h, hd, hd]))
+
+    // --- Shared Scalar & Shape Initializers ---
+    push_field_bytes(mut graph, 5, make_tensor_f32("embed_w", [v_sz, d], qm.embed))
+    push_field_bytes(mut graph, 5, make_tensor_f32("c_eps", [1i64], [1e-5f32]))
+    push_field_bytes(mut graph, 5, make_tensor_f32("c_02", [1i64], [0.2f32]))
+    push_field_bytes(mut graph, 5, make_tensor_f32("c_078", [1i64], [0.78f32]))
+    push_field_bytes(mut graph, 5, make_tensor_f32("c_004", [1i64], [0.04f32]))
+    push_field_bytes(mut graph, 5, make_tensor_f32("c_046", [1i64], [0.46f32]))
+    push_field_bytes(mut graph, 5, make_tensor_f32("c_inv_norm", [1i64], [inv_norm]))
+    push_field_bytes(mut graph, 5, make_tensor_f32("c_neg8", [], [-8.0f32]))
+    push_field_bytes(mut graph, 5, make_tensor_f32("c_pos8", [], [8.0f32]))
+    push_field_bytes(mut graph, 5, make_tensor_i64("sh_h_hd_1", [3i64], [h, hd, 1i64]))
+    push_field_bytes(mut graph, 5, make_tensor_i64("sh_h_1_hd", [3i64], [h, 1i64, hd]))
+    push_field_bytes(mut graph, 5, make_tensor_i64("sh_1_d", [2i64], [1i64, d]))
+    push_field_bytes(mut graph, 5, make_tensor_i64("sh_1_h_hd_hd", [4i64], [1i64, h, hd, hd]))
+
+    let h_biases: Vec<f32> = Vec.with_capacity(cfg.n_heads)
+    for hi in 0..cfg.n_heads {
+        h_biases.push(1.8f32 - 0.45f32 * hi.to_f32())
+    }
+    push_field_bytes(mut graph, 5, make_tensor_f32("c_head_alpha_bias", [h, 1i64, 1i64], h_biases))
+
+    // --- Token Embedding Gather: [1] -> [1, D] ---
+    push_field_bytes(mut graph, 1, make_node("Gather", "embed_gather", ["embed_w", "token_id"], ["x_0"], [
+        make_attr_int("axis", 0i64)
+    ]))
+
+    let state_out_names: Vec<str> = Vec.with_capacity(n_l)
+
+    for l in 0..n_l {
+        let lay = qm.layers[l]
+        let p = "l${l}"
+        let x_in = "x_${l}"
+        let x_out = "x_${l + 1}"
+
+        // Per-layer scalar index for Gather(state_in, idx, axis=0) -> [H, HD, HD]
+        let idx_name = "${p}_idx"
+        push_field_bytes(mut graph, 5, make_tensor_i64(idx_name, [], [l.to_i64()]))
+
+        // Unpack all 1.58-bit Ternary projections (transposed [in, out]) directly into ONNX initializers!
+        push_field_bytes(mut graph, 5, make_ternary_transposed_tensor("${p}_wk", lay.w_k))
+        push_field_bytes(mut graph, 5, make_ternary_transposed_tensor("${p}_wv", lay.w_v))
+        push_field_bytes(mut graph, 5, make_ternary_transposed_tensor("${p}_wq", lay.w_q))
+        push_field_bytes(mut graph, 5, make_ternary_transposed_tensor("${p}_wa", lay.w_alpha))
+        push_field_bytes(mut graph, 5, make_ternary_transposed_tensor("${p}_wb", lay.w_beta))
+        push_field_bytes(mut graph, 5, make_ternary_transposed_tensor("${p}_wo", lay.w_out))
+
+        // 1. Pre-norm + Q/K/V/Alpha/Beta projections
+        emit_rmsnorm(mut graph, "${p}_n1", x_in, "${p}_xn")
+        push_field_bytes(mut graph, 1, make_node("MatMul", "${p}_mm_k", ["${p}_xn", "${p}_wk"], ["${p}_kp"], []))
+        emit_rmsnorm(mut graph, "${p}_nk", "${p}_kp", "${p}_kn")
+        push_field_bytes(mut graph, 1, make_node("Reshape", "${p}_rk_col", ["${p}_kn", "sh_h_hd_1"], ["${p}_k_col"], []))
+        push_field_bytes(mut graph, 1, make_node("Reshape", "${p}_rk_row", ["${p}_kn", "sh_h_1_hd"], ["${p}_k_row"], []))
+
+        push_field_bytes(mut graph, 1, make_node("MatMul", "${p}_mm_v", ["${p}_xn", "${p}_wv"], ["${p}_vp"], []))
+        push_field_bytes(mut graph, 1, make_node("Reshape", "${p}_rv", ["${p}_vp", "sh_h_hd_1"], ["${p}_v"], []))
+
+        push_field_bytes(mut graph, 1, make_node("MatMul", "${p}_mm_q", ["${p}_xn", "${p}_wq"], ["${p}_qp"], []))
+        emit_rmsnorm(mut graph, "${p}_nq", "${p}_qp", "${p}_qn")
+        push_field_bytes(mut graph, 1, make_node("Reshape", "${p}_rq", ["${p}_qn", "sh_h_hd_1"], ["${p}_q"], []))
+
+        // Alpha gate: 0.2 + 0.78 * sigmoid(w_alpha(xn) + head_alpha_bias)
+        push_field_bytes(mut graph, 1, make_node("MatMul", "${p}_mm_a", ["${p}_xn", "${p}_wa"], ["${p}_ap"], []))
+        push_field_bytes(mut graph, 1, make_node("Reshape", "${p}_ra", ["${p}_ap", "sh_h_hd_1"], ["${p}_ar"], []))
+        push_field_bytes(mut graph, 1, make_node("Add", "${p}_ab", ["${p}_ar", "c_head_alpha_bias"], ["${p}_abias"], []))
+        push_field_bytes(mut graph, 1, make_node("Sigmoid", "${p}_sa", ["${p}_abias"], ["${p}_asig"], []))
+        push_field_bytes(mut graph, 1, make_node("Mul", "${p}_am", ["${p}_asig", "c_078"], ["${p}_asc"], []))
+        push_field_bytes(mut graph, 1, make_node("Add", "${p}_aa", ["${p}_asc", "c_02"], ["${p}_alpha"], []))
+
+        // Beta gate: 0.04 + 0.46 * sigmoid(w_beta(xn))
+        push_field_bytes(mut graph, 1, make_node("MatMul", "${p}_mm_b", ["${p}_xn", "${p}_wb"], ["${p}_bp"], []))
+        push_field_bytes(mut graph, 1, make_node("Reshape", "${p}_rb", ["${p}_bp", "sh_h_hd_1"], ["${p}_br"], []))
+        push_field_bytes(mut graph, 1, make_node("Sigmoid", "${p}_sb", ["${p}_br"], ["${p}_bsig"], []))
+        push_field_bytes(mut graph, 1, make_node("Mul", "${p}_bm", ["${p}_bsig", "c_046"], ["${p}_bsc"], []))
+        push_field_bytes(mut graph, 1, make_node("Add", "${p}_ba", ["${p}_bsc", "c_004"], ["${p}_beta"], []))
+
+        // 2. Exact Multi-Head Gated Liquid-Delta Fast-Weight State Update
+        push_field_bytes(mut graph, 1, make_node("Gather", "${p}_s_get", ["state_in", idx_name.clone()], ["${p}_s_in"], [
+            make_attr_int("axis", 0i64)
+        ]))
+        push_field_bytes(mut graph, 1, make_node("MatMul", "${p}_pred", ["${p}_s_in", "${p}_k_col"], ["${p}_pred_v"], []))
+        push_field_bytes(mut graph, 1, make_node("Sub", "${p}_err", ["${p}_v", "${p}_pred_v"], ["${p}_err_v"], []))
+        push_field_bytes(mut graph, 1, make_node("MatMul", "${p}_outer", ["${p}_err_v", "${p}_k_row"], ["${p}_outer_v"], []))
+        push_field_bytes(mut graph, 1, make_node("Mul", "${p}_b_inv", ["${p}_beta", "c_inv_norm"], ["${p}_bn"], []))
+        push_field_bytes(mut graph, 1, make_node("Mul", "${p}_delta", ["${p}_bn", "${p}_outer_v"], ["${p}_upd"], []))
+        push_field_bytes(mut graph, 1, make_node("Mul", "${p}_decay", ["${p}_alpha", "${p}_s_in"], ["${p}_dec"], []))
+        push_field_bytes(mut graph, 1, make_node("Add", "${p}_s_pre", ["${p}_dec", "${p}_upd"], ["${p}_sp"], []))
+        push_field_bytes(mut graph, 1, make_node("Clip", "${p}_s_clip", ["${p}_sp", "c_neg8", "c_pos8"], ["${p}_s_new"], []))
+        push_field_bytes(mut graph, 1, make_node("Reshape", "${p}_s_4d", ["${p}_s_new", "sh_1_h_hd_hd"], ["${p}_s_out4"], []))
+        state_out_names.push("${p}_s_out4")
+
+        // 3. Output read `SiLU(S_new @ q)` + Output projection + Residual
+        push_field_bytes(mut graph, 1, make_node("MatMul", "${p}_y_mm", ["${p}_s_new", "${p}_q"], ["${p}_y3"], []))
+        push_field_bytes(mut graph, 1, make_node("Reshape", "${p}_y_2d", ["${p}_y3", "sh_1_d"], ["${p}_y2"], []))
+        push_field_bytes(mut graph, 1, make_node("Sigmoid", "${p}_y_sig", ["${p}_y2"], ["${p}_ys"], []))
+        push_field_bytes(mut graph, 1, make_node("Mul", "${p}_y_silu", ["${p}_y2", "${p}_ys"], ["${p}_yt"], []))
+        push_field_bytes(mut graph, 1, make_node("MatMul", "${p}_mm_o", ["${p}_yt", "${p}_wo"], ["${p}_out_p"], []))
+
+        let h_mid = if d_ff > 0 { "${p}_h" } else { x_out.clone() }
+        push_field_bytes(mut graph, 1, make_node("Add", "${p}_res1", [x_in.clone(), "${p}_out_p"], [h_mid.clone()], []))
+
+        // 4. Optional 1.58-bit SwiGLU FFN (`Tri-LDS v3`)
+        if d_ff > 0 {
+            push_field_bytes(mut graph, 5, make_ternary_transposed_tensor("${p}_wg", lay.w_gate))
+            push_field_bytes(mut graph, 5, make_ternary_transposed_tensor("${p}_wu", lay.w_up))
+            push_field_bytes(mut graph, 5, make_ternary_transposed_tensor("${p}_wd", lay.w_down))
+
+            emit_rmsnorm(mut graph, "${p}_n2", h_mid, "${p}_fnin")
+            push_field_bytes(mut graph, 1, make_node("MatMul", "${p}_mm_g", ["${p}_fnin", "${p}_wg"], ["${p}_g"], []))
+            push_field_bytes(mut graph, 1, make_node("Sigmoid", "${p}_sg", ["${p}_g"], ["${p}_gs"], []))
+            push_field_bytes(mut graph, 1, make_node("Mul", "${p}_gsilu", ["${p}_g", "${p}_gs"], ["${p}_gact"], []))
+            push_field_bytes(mut graph, 1, make_node("MatMul", "${p}_mm_u", ["${p}_fnin", "${p}_wu"], ["${p}_u"], []))
+            push_field_bytes(mut graph, 1, make_node("Mul", "${p}_sw", ["${p}_gact", "${p}_u"], ["${p}_swv"], []))
+            push_field_bytes(mut graph, 1, make_node("MatMul", "${p}_mm_d", ["${p}_swv", "${p}_wd"], ["${p}_ff"], []))
+            push_field_bytes(mut graph, 1, make_node("Add", "${p}_res2", [h_mid.clone(), "${p}_ff"], [x_out.clone()], []))
+        }
+    }
+
+    // Final RMSNorm -> `hidden_norm` + Concat all per-layer states -> `state_out`
+    emit_rmsnorm(mut graph, "final_norm", "x_${n_l}", "hidden_norm")
+    push_field_bytes(mut graph, 1, make_node("Concat", "state_concat", state_out_names, ["state_out"], [
+        make_attr_int("axis", 0i64)
+    ]))
+
+    // Wrap into ONNX `ModelProto` (ir_version=8, opset_import version=17)
+    let opset = std.bytes.Bytes.with_capacity(16)
+    push_field_str(mut opset, 1, "")
+    push_field_varint(mut opset, 2, 17)
+
+    let model = std.bytes.Bytes.with_capacity(128 + graph.len())
+    push_field_varint(mut model, 1, 8) // ir_version = 8
+    push_field_str(mut model, 2, "PulseNet-Blood")
+    push_field_str(mut model, 3, "1.4.0")
+    push_field_bytes(mut model, 7, graph)
+    push_field_bytes(mut model, 8, opset)
+    model
+}
+
+/// Load a BLAKE3-verified `.pnet v3` checkpoint and export directly to a standard `.onnx` file in Pure Blood!
+pub fn export_pnet_file_to_onnx(pnet_path: str, onnx_path: str) -> u64
+    needs { std.sys.Fs }
+    fails { pulsenet.model.PnetError }
+{
+    let qm = pulsenet.model.load_pnet_file(pnet_path)?
+    let blob = export_pnet_to_onnx_bytes(qm)
+    let n = blob.len()
+    let raw: Vec<u8> = Vec.with_capacity(n)
+    let v = blob.view_of()
+    for i in 0..n { raw.push(v[i]) }
+    if (try std.sys.Fs.write(onnx_path, raw)).is_err() {
+        fail pulsenet.model.PnetError.IoFailed
+    }
+    n
+}

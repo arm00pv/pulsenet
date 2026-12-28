@@ -1,6 +1,6 @@
 Package {
     name: "pulsenet"
-    version: "1.3.0"
+    version: "1.4.0"
     entry: "pulsenet.cli.main"
     ffi: Ffi { symbols: ["pulsenet_*"] }
     test_deps: [

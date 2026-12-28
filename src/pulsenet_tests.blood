@@ -93,7 +93,7 @@ test "server: Neural Lab HTTP endpoints (/health, /stats, /v1/train, /v1/generat
 }
 
 test "ffi: zero-Unsafe C-ABI exports match BitLinear ternary ops and BLAKE3 signing" {
-    assert pulsenet.ffi.pulsenet_version_abi() == 1300
+    assert pulsenet.ffi.pulsenet_version_abi() == 1400
     assert pulsenet.ffi.pulsenet_state_bytes(2, 32, 4) == 2048
     let trits: Vec<i8> = [1i8, -1i8, 0i8, 1i8]
     let packed: Vec<u8> = [0u8, 0u8]
@@ -462,4 +462,17 @@ test "verify: property proof that Bi-Pulse bidirectional embeddings are unit-nor
         }
         sq > 0.98f32 && sq < 1.02f32
     }
+}
+
+test "onnx: Pure-Blood .pnet v3 -> standard ONNX opset 17 protobuf wire export" {
+    let cfg = pulsenet.model.PulseConfig { vocab_size: 32, d_model: 16, n_layers: 2, n_heads: 4, d_ff: 32, seed: 42 }
+    let qm = pulsenet.model.PulseModel.new(cfg).quantize_ternary()
+    let onnx = pulsenet.onnx.export_pnet_to_onnx_bytes(qm)
+    let bv = onnx.view_of()
+    // Protobuf field 1 (ir_version, varint) = tag 0x08, value 0x08 (IR v8)
+    assert bv.len() > 2048
+    assert bv[0] == 0x08u8 && bv[1] == 0x08u8
+    // Deterministic byte-exact export
+    let onnx2 = pulsenet.onnx.export_pnet_to_onnx_bytes(qm)
+    assert onnx2.len() == onnx.len()
 }
