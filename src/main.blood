@@ -29,7 +29,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_line("  codec-eval  --pcodec F.pcodec [--json]                     Evaluate a BLAKE3-verified Learned Neural FSQ Codec (.pcodec v1)")?
     print_line("  train     <file> [--epochs 40] [--heads 4] [--out F.pnet]  Train on CPU in pure Blood & save BLAKE3 .pnet v3")?
     print_line("  train-gpu [--mode lm|embed] [--corpus F] [--out F.pnet]    Orchestrate zero-PyTorch BloodHIP native AMD ROCm GPU training")?
-    print_line("  adapt     --model F.pnet --text TEXT [--tokenizer T.btok] [--steps 6] [--lr 0.5] [--state-in S] [--state-out S]")?
+    print_line("  adapt     --model F.pnet --text TEXT|--file F [--eval-file HELDOUT] [--tokenizer T.btok] [--steps 6] [--lr 0.5] [--state-in S] [--state-out S]")?
     print_line("  export-onnx --model F.pnet --out F.onnx [--quant int8|fp32] [--tokenizer T.btok] [--bundle-dir DIR]")?
     print_line("  generate --model F.pnet --prompt TEXT [--max-tokens 48] [--state-in S.pstate] [--state-out S.pstate]")?
     print_line("  serve    [--port 8795] [--d-model 32] [--layers 2] [--heads 4]")?
@@ -452,6 +452,7 @@ pub fn main() -> u8 {
                 let file_path = ""
                 let state_in = ""
                 let state_out = ""
+                let eval_file = ""
                 let steps: u64 = 6
                 let lr: f32 = 0.5f32
                 let i: u64 = 1
@@ -467,6 +468,9 @@ pub fn main() -> u8 {
                         i += 2
                     } else if args[i] == "--file" && i + 1 < args.len() {
                         file_path = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--eval-file" && i + 1 < args.len() {
+                        eval_file = args[i + 1].clone()
                         i += 2
                     } else if args[i] == "--state-in" && i + 1 < args.len() {
                         state_in = args[i + 1].clone()
@@ -513,7 +517,25 @@ pub fn main() -> u8 {
                                 .Some(v) => pulsenet.btok.encode_bpe(v, text)
                                 .None => pulsenet.model.bytes_to_ids(text)
                             }
+                            let base_st = pulsenet.model.PulseState {
+                                n_layers: st.n_layers
+                                n_heads: st.n_heads
+                                head_dim: st.head_dim
+                                steps: st.steps
+                                mem: st.mem.clone()
+                            }
                             let rep = pulsenet.model.adapt_state_ttt(qm, mut st, ids, steps, lr)
+                            if !eval_file.is_empty() {
+                                if (try std.sys.Fs.read_text(eval_file)).ok() is .Some(etxt) {
+                                    let eids = match vocab_opt {
+                                        .Some(v) => pulsenet.btok.encode_bpe(v, etxt)
+                                        .None => pulsenet.model.bytes_to_ids(etxt)
+                                    }
+                                    let held_base = pulsenet.model.eval_ternary_loss_with_state(qm, base_st, eids)
+                                    let held_adapt = pulsenet.model.eval_ternary_loss_with_state(qm, st, eids)
+                                    print_line("PulseNet TTT Held-Out Eval (${eids.len()} unseen tok) | loss ${held_base} -> ${held_adapt} | ppl ${pulsenet.bitlinear.safe_exp(held_base)} -> ${pulsenet.bitlinear.safe_exp(held_adapt)}")?
+                                }
+                            }
                             if !state_out.is_empty() {
                                 let sb = pulsenet.model.save_pstate_file(st, state_out)?
                                 print_line("PulseNet Online TTT-GD OK (${ids.len()} tok, ${rep.accepted_steps}/${rep.steps} steps) | loss ${rep.initial_loss} -> ${rep.adapted_loss} | ppl ${rep.initial_ppl} -> ${rep.adapted_ppl} | saved ${sb} B BLAKE3 .pstate -> `${state_out}`")?
