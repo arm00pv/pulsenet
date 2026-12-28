@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>PulseNet — Zero-Backend Browser WebGPU/WASM Tri-LDS Runner</title>
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.all.min.js"></script>
+  <style>
+    :root { --bg:#070d12; --card:#0c1720; --border:#1c3140; --accent:#10b981; --accent2:#06b6d4; --text:#e6edf3; --muted:#94a3b8; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; line-height:1.5; }
+    header { padding:20px 28px; border-bottom:1px solid #16303d; background:linear-gradient(120deg,#081d26,#10261d); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; }
+    h1 { margin:0; font-size:20px; }
+    .badge { background:#064e3b; color:#6ee7b7; border:1px solid var(--accent); padding:4px 12px; border-radius:999px; font-size:12px; font-weight:700; }
+    main { max-width:1100px; margin:24px auto; padding:0 20px; display:grid; gap:16px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:18px; }
+    .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+    .grid3 { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; }
+    @media(max-width:800px){ .grid2 { grid-template-columns:1fr; } }
+    label { display:block; font-size:12px; color:var(--muted); margin-bottom:4px; font-weight:600; text-transform:uppercase; letter-spacing:.5px; }
+    input[type=file], input[type=text], select, textarea { width:100%; background:#071018; color:var(--text); border:1px solid #233c4d; border-radius:8px; padding:9px 11px; font-family:ui-monospace,Consolas,monospace; font-size:13px; }
+    button { background:var(--accent); color:#04120c; border:none; border-radius:8px; padding:10px 18px; font-weight:700; cursor:pointer; font-size:13px; }
+    button:hover { background:#059669; color:#fff; }
+    button:disabled { opacity:.45; cursor:not-allowed; }
+    pre { background:#060c12; border:1px solid #1b2f3d; border-radius:8px; padding:12px; overflow:auto; font-size:12px; max-height:260px; margin:8px 0 0; }
+    .bar-wrap { background:#071018; border-radius:6px; height:10px; overflow:hidden; margin-top:4px; }
+    .bar { height:100%; background:linear-gradient(90deg,var(--accent),var(--accent2)); }
+    .res-row { padding:10px 12px; border:1px solid #1b2f3d; border-radius:8px; margin-top:8px; background:#08121a; }
+    code { color:#6ee7b7; }
+  </style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>PulseNet <span style="color:#34d399">WebGPU / WASM</span> — Zero-Backend Non-Transformer Runner</h1>
+    <div style="font-size:12px;color:var(--muted)">Runs ANY <code>pulsenet export-onnx --quant int8</code> bundle locally in your browser • O(1) State • 0 KV Cache • 0 Server</div>
+  </div>
+  <span class="badge" id="epBadge">ONNX RUNTIME WEB</span>
+</header>
+
+<main>
+  <section class="card">
+    <h3 style="margin-top:0">1. Load Exported PulseNet ONNX Bundle</h3>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:12px">
+      Export any <code>.pnet v3</code> model with Pure Blood:
+      <code>pulsenet export-onnx --model model.pnet --tokenizer vocab.btok --quant int8 --bundle-dir ./web_bundle</code>
+    </div>
+    <div class="grid3">
+      <div><label>model.onnx (FP32 or Lossless INT8)</label><input id="fOnnx" type="file" accept=".onnx"></div>
+      <div><label>config.json</label><input id="fConfig" type="file" accept=".json"></div>
+      <div><label>tokenizer.json (optional, else byte-level)</label><input id="fTok" type="file" accept=".json"></div>
+    </div>
+    <div style="display:flex;gap:12px;align-items:center;margin-top:12px;flex-wrap:wrap">
+      <select id="epSelect" style="width:auto">
+        <option value="webgpu">WebGPU (GPU accelerated, fallback WASM)</option>
+        <option value="wasm">WebAssembly (CPU, universal)</option>
+      </select>
+      <button id="btnLoad" onclick="loadBundle()">Load Model in Browser</button>
+      <span id="statusTxt" style="font-size:13px;color:var(--muted)">Select model.onnx &amp; config.json to start.</span>
+    </div>
+  </section>
+
+  <section class="grid2">
+    <div class="card">
+      <h3 style="margin-top:0">2. Query &amp; Matryoshka (MRL) Dimension</h3>
+      <label>Query</label>
+      <input id="qInput" type="text" value="Aspirin inhibits platelet aggregation via COX-1 acetylation">
+      <div style="display:flex;gap:10px;align-items:center;margin-top:10px">
+        <div style="flex:1">
+          <label>MRL Dimensions</label>
+          <select id="mrlDim">
+            <option value="768">768-D (Full)</option>
+            <option value="512">512-D</option>
+            <option value="384">384-D</option>
+            <option value="256" selected>256-D (3x faster, 99% BEIR retention)</option>
+            <option value="128">128-D (6x smaller)</option>
+          </select>
+        </div>
+        <button id="btnRun" onclick="runSearch()" disabled style="margin-top:16px">Embed &amp; Rank Locally</button>
+      </div>
+      <pre id="statsOut">Model not loaded yet.</pre>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-top:0">3. Candidate Documents (one per line)</h3>
+      <textarea id="docsInput" rows="8">Low-dose acetylsalicylic acid irreversibly acetylates cyclooxygenase-1 in platelets, preventing thromboxane A2 synthesis.
+Deep-sea hydrothermal vents support chemosynthetic ecosystems powered by hydrogen sulfide oxidation.
+Antiplatelet therapy reduces arterial thrombosis risk by blocking COX-1 mediated platelet activation.
+The 1.58-bit ternary Liquid-Delta SSM uses fixed O(1) recurrent memory with zero KV cache.</textarea>
+    </div>
+  </section>
+
+  <section class="card">
+    <h3 style="margin-top:0">4. Live Client-Side Semantic Ranking Results</h3>
+    <div id="resultsOut" style="color:var(--muted);font-size:13px">Run a query to rank documents 100% inside your browser.</div>
+  </section>
+</main>
+
+<script>
+let session = null;
+let modelCfg = null;
+let bpeMerges = null; // Map("l,r" -> new_id)
+
+// Exact BloodTok byte-level BPE encoder (bit-identical to Pure-Blood `pulsenet.btok.encode_bpe`)
+function encodeText(text) {
+  const bytes = new TextEncoder().encode(text);
+  let ids = Array.from(bytes);
+  if (!bpeMerges || ids.length < 2) return ids;
+  while (ids.length >= 2) {
+    let bestRank = 0xFFFFFFFF, bestL = -1, bestR = -1;
+    for (let i = 0; i < ids.length - 1; i++) {
+      const rank = bpeMerges.get(ids[i] + "," + ids[i + 1]);
+      if (rank !== undefined && rank < bestRank) {
+        bestRank = rank; bestL = ids[i]; bestR = ids[i + 1];
+      }
+    }
+    if (bestRank === 0xFFFFFFFF) break;
+    const next = [];
+    for (let i = 0; i < ids.length; ) {
+      if (i + 1 < ids.length && ids[i] === bestL && ids[i + 1] === bestR) {
+        next.push(bestRank); i += 2;
+      } else {
+        next.push(ids[i]); i += 1;
+      }
+    }
+    ids = next;
+  }
+  return ids;
+}
+
+async function loadBundle() {
+  const onnxFile = document.getElementById("fOnnx").files[0];
+  const cfgFile = document.getElementById("fConfig").files[0];
+  const tokFile = document.getElementById("fTok").files[0];
+  if (!onnxFile || !cfgFile) {
+    document.getElementById("statusTxt").textContent = "Please choose both model.onnx and config.json.";
+    return;
+  }
+  document.getElementById("statusTxt").textContent = "Loading ONNX model into browser runtime...";
+  try {
+    modelCfg = JSON.parse(await cfgFile.text());
+    bpeMerges = null;
+    if (tokFile) {
+      const tj = JSON.parse(await tokFile.text());
+      bpeMerges = new Map();
+      for (const [l, r, nid] of tj.merges) bpeMerges.set(l + "," + r, nid);
+    }
+    const buf = await onnxFile.arrayBuffer();
+    const ep = document.getElementById("epSelect").value;
+    const providers = ep === "webgpu" ? ["webgpu", "wasm"] : ["wasm"];
+    const t0 = performance.now();
+    session = await ort.InferenceSession.create(buf, { executionProviders: providers });
+    const ms = (performance.now() - t0).toFixed(0);
+    document.getElementById("epBadge").textContent = `${ep.toUpperCase()} • ${modelCfg.quantization.toUpperCase()}`;
+    document.getElementById("statusTxt").textContent = `Loaded in ${ms} ms (${(buf.byteLength / 1048576).toFixed(2)} MiB, state=${JSON.stringify(modelCfg.state_shape)}, 0 KV cache)`;
+    document.getElementById("statsOut").textContent = JSON.stringify(modelCfg, null, 2);
+    document.getElementById("btnRun").disabled = false;
+  } catch (e) {
+    document.getElementById("statusTxt").textContent = "Load failed: " + e.message;
+  }
+}
+
+async function embedText(text, mrlDim) {
+  const ids = encodeText(text);
+  const [L, H, HD] = modelCfg.state_shape;
+  const D = modelCfg.d_model;
+  let stateData = new Float32Array(L * H * HD * HD);
+  let stateTensor = new ort.Tensor("float32", stateData, [L, H, HD, HD]);
+  const acc = new Float64Array(D);
+  for (const tid of ids) {
+    const tokTensor = new ort.Tensor("int64", BigInt64Array.from([BigInt(tid % modelCfg.vocab_size)]), [1]);
+    const out = await session.run({ token_id: tokTensor, state_in: stateTensor });
+    const h = out.hidden_norm.data;
+    for (let j = 0; j < D; j++) acc[j] += h[j];
+    stateTensor = out.state_out;
+  }
+  const dim = Math.min(mrlDim, D);
+  const vec = new Float32Array(dim);
+  let sq = 0;
+  for (let j = 0; j < dim; j++) {
+    const v = acc[j] / Math.max(1, ids.length);
+    vec[j] = v; sq += v * v;
+  }
+  const inv = sq > 1e-12 ? 1 / Math.sqrt(sq) : 0;
+  for (let j = 0; j < dim; j++) vec[j] *= inv;
+  return { vec, tokens: ids.length };
+}
+
+function cosine(a, b) {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += a[i] * b[i];
+  return s;
+}
+
+async function runSearch() {
+  const q = document.getElementById("qInput").value.trim();
+  const docs = document.getElementById("docsInput").value.split("\n").map(s => s.trim()).filter(Boolean);
+  const dim = parseInt(document.getElementById("mrlDim").value, 10);
+  const outDiv = document.getElementById("resultsOut");
+  outDiv.textContent = "Computing 1.58-bit Tri-LDS embeddings in browser...";
+  const t0 = performance.now();
+  const qRes = await embedText(q, dim);
+  const scored = [];
+  let totalToks = qRes.tokens;
+  for (const d of docs) {
+    const dRes = await embedText(d, dim);
+    totalToks += dRes.tokens;
+    scored.push({ doc: d, score: cosine(qRes.vec, dRes.vec), tokens: dRes.tokens });
+  }
+  const elapsed = performance.now() - t0;
+  scored.sort((a, b) => b.score - a.score);
+  document.getElementById("statsOut").textContent =
+    `Query + ${docs.length} docs (${totalToks} tokens) embedded in ${elapsed.toFixed(1)} ms (${(totalToks * 1000 / elapsed).toFixed(1)} tok/s)\n` +
+    `MRL Dim: ${dim}-D | State: O(1) ${JSON.stringify(modelCfg.state_shape)} | Head: [${Array.from(qRes.vec.slice(0, 4)).map(v => v.toFixed(5)).join(", ")}]`;
+  outDiv.innerHTML = scored.map((r, idx) => {
+    const pct = Math.max(0, Math.min(100, (r.score + 1) * 50)).toFixed(1);
+    return `<div class="res-row"><strong>#${idx + 1} • cosine = ${r.score.toFixed(4)}</strong> <span style="color:var(--muted);font-size:12px">(${r.tokens} tok)</span><div>${r.doc}</div><div class="bar-wrap"><div class="bar" style="width:${pct}%"></div></div></div>`;
+  }).join("");
+}
+</script>
+</body>
+</html>

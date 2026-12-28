@@ -142,6 +142,44 @@ pub fn bitlinear_matvec(m: TernaryMatrix, x: [f32]) -> Vec<f32> {
     out
 }
 
+/// Addition/subtraction-only transpose product (`x_grad = W^T · y_grad`) for 1.58-bit `TernaryMatrix`!
+/// Enables zero-multiply analytical gradient backprop during inference-time online TTT adaptation.
+pub fn bitlinear_matvec_transpose(m: TernaryMatrix, y: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(m.cols)
+    for _ in 0..m.cols { out.push(0.0f32) }
+    let cols = m.cols
+    let bpr = (cols + 3) / 4
+    for r in 0..m.rows {
+        let yr = y[r] * m.scale
+        if yr > -0.0000001f32 && yr < 0.0000001f32 { continue }
+        let row_byte_off = r * bpr
+        let c: u64 = 0
+        for bi in 0..bpr {
+            let byte = m.packed[row_byte_off + bi]
+            if byte != 0u8 {
+                let c0 = byte & 0x03u8
+                if c < cols {
+                    if c0 == 1u8 { out[c] = out[c] + yr } else if c0 == 2u8 { out[c] = out[c] - yr }
+                }
+                let c1 = (byte >> 2) & 0x03u8
+                if c + 1 < cols {
+                    if c1 == 1u8 { out[c + 1] = out[c + 1] + yr } else if c1 == 2u8 { out[c + 1] = out[c + 1] - yr }
+                }
+                let c2 = (byte >> 4) & 0x03u8
+                if c + 2 < cols {
+                    if c2 == 1u8 { out[c + 2] = out[c + 2] + yr } else if c2 == 2u8 { out[c + 2] = out[c + 2] - yr }
+                }
+                let c3 = (byte >> 6) & 0x03u8
+                if c + 3 < cols {
+                    if c3 == 1u8 { out[c + 3] = out[c + 3] + yr } else if c3 == 2u8 { out[c + 3] = out[c + 3] - yr }
+                }
+            }
+            c += 4
+        }
+    }
+    out
+}
+
 /// Standard FP32 matrix-vector product (`y = W · x`) used during FP32 training / reference verification.
 pub fn fp32_matvec(w: [f32], rows: u64, cols: u64, x: [f32]) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity(rows)
@@ -243,6 +281,25 @@ pub fn int8_matvec(m: Int8Matrix, x: [f32]) -> Vec<f32> {
             c += 1
         }
         out.push(acc * m.row_scales[r])
+    }
+    out
+}
+
+/// Exact transpose product (`x_grad = W^T · y_grad`) for per-row symmetric `Int8Matrix` (`lm_head`).
+pub fn int8_matvec_transpose(m: Int8Matrix, y: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(m.cols)
+    for _ in 0..m.cols { out.push(0.0f32) }
+    let cols = m.cols
+    for r in 0..m.rows {
+        let yr = y[r] * m.row_scales[r]
+        if yr > -0.0000001f32 && yr < 0.0000001f32 { continue }
+        let base = r * cols
+        for c in 0..cols {
+            let wv = m.weights[base + c].to_f32()
+            if wv != 0.0f32 {
+                out[c] = out[c] + yr * wv
+            }
+        }
     }
     out
 }

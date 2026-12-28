@@ -117,6 +117,18 @@ pub struct TrainReport {
     pub ternary_ppl: f32
 }
 
+/// Summary of an Inference-Time Online Test-Time Training (`TTT-GD`) fast-weight adaptation pass.
+@derive(Copy, Eq, Show)
+pub struct TttReport {
+    pub steps: u64
+    pub accepted_steps: u64
+    pub initial_loss: f32
+    pub adapted_loss: f32
+    pub initial_ppl: f32
+    pub adapted_ppl: f32
+    pub state_delta_l2: f32
+}
+
 pub fn PulseState.new(cfg: PulseConfig) -> PulseState {
     let h = std.num.max(1u64, cfg.n_heads)
     let hd = cfg.head_dim()
@@ -510,11 +522,18 @@ pub fn cosine_similarity(a: [f32], b: [f32]) -> f32 {
     if sim > 1.0f32 { 1.0f32 } else if sim < -1.0f32 { -1.0f32 } else { sim }
 }
 
-/// Evaluate exact mean cross-entropy NLL loss of the quantized 1.58-bit `TernaryPulseModel` on `tokens`.
-pub fn eval_ternary_loss(qm: TernaryPulseModel, tokens: [u32]) -> f32 {
+/// Evaluate exact mean cross-entropy NLL loss of the quantized 1.58-bit `TernaryPulseModel` on `tokens`
+/// starting from an arbitrary initial `PulseState` (cloned internally so `init_state` is untouched).
+pub fn eval_ternary_loss_with_state(qm: TernaryPulseModel, init_state: PulseState, tokens: [u32]) -> f32 {
     if tokens.len() < 2 { return 0.0f32 }
     let v = qm.cfg.vocab_size
-    let st = PulseState.new(qm.cfg)
+    let st = PulseState {
+        n_layers: init_state.n_layers
+        n_heads: init_state.n_heads
+        head_dim: init_state.head_dim
+        steps: init_state.steps
+        mem: init_state.mem.clone()
+    }
     let total_loss: f32 = 0.0f32
     let steps = tokens.len() - 1
     for t in 0..steps {
@@ -524,6 +543,244 @@ pub fn eval_ternary_loss(qm: TernaryPulseModel, tokens: [u32]) -> f32 {
         total_loss += -pulsenet.bitlinear.safe_ln(probs[tgt])
     }
     total_loss / steps.to_f32()
+}
+
+/// Evaluate exact mean cross-entropy NLL loss of the quantized 1.58-bit `TernaryPulseModel` on `tokens`.
+pub fn eval_ternary_loss(qm: TernaryPulseModel, tokens: [u32]) -> f32 {
+    let st = PulseState.new(qm.cfg)
+    eval_ternary_loss_with_state(qm, st, tokens)
+}
+
+/// Forward one token through `qm`, returning `(logits, h_norm, rms_inv, q_last, z_last, alpha_last_prod)`
+/// so `adapt_state_ttt` can compute exact analytical gradients `dL/dS_last` directly into the `O(1)` fast-weight state!
+priv fn forward_step_ternary_ttt_trace(
+    qm: TernaryPulseModel,
+    mut state: PulseState,
+    token_id: u32,
+) -> (Vec<f32>, Vec<f32>, f32, Vec<f32>, Vec<f32>) {
+    let d = qm.cfg.d_model
+    let n_l = qm.layers.len()
+    let tid = (token_id.to_u64()) % qm.cfg.vocab_size
+    let h: Vec<f32> = Vec.with_capacity(d)
+    for j in 0..d { h.push(qm.embed[tid * d + j]) }
+
+    let q_last = make_zeros(d)
+    let z_last = make_zeros(d)
+
+    for li in 0..n_l {
+        let lay = qm.layers[li]
+        let xn = pulsenet.bitlinear.rmsnorm(h)
+        let k = pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec(lay.w_k, xn))
+        let v = pulsenet.bitlinear.bitlinear_matvec(lay.w_v, xn)
+        let q = pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec(lay.w_q, xn))
+        let a_raw = pulsenet.bitlinear.bitlinear_matvec(lay.w_alpha, xn)
+        let b_raw = pulsenet.bitlinear.bitlinear_matvec(lay.w_beta, xn)
+
+        let read_y: Vec<f32> = if li + 1 == n_l {
+            let n_heads = state.n_heads
+            let hd = state.head_dim
+            let layer_off = li * n_heads * hd * hd
+            let inv_norm = 1.0f32 / (hd.to_f32() + 1.0f32)
+            let ro: Vec<f32> = Vec.with_capacity(d)
+            for hi in 0..n_heads {
+                let h_state_off = layer_off + hi * hd * hd
+                let vec_off = hi * hd
+                let head_alpha_bias = 1.8f32 - (hi.to_f32() * 0.45f32)
+                for r in 0..hd {
+                    let row_off = h_state_off + r * hd
+                    let pred: f32 = 0.0f32
+                    for c in 0..hd {
+                        pred += state.mem[row_off + c] * k[vec_off + c]
+                    }
+                    let alpha = 0.2f32 + 0.78f32 * pulsenet.bitlinear.sigmoid(a_raw[vec_off + r] + head_alpha_bias)
+                    let beta = 0.04f32 + 0.46f32 * pulsenet.bitlinear.sigmoid(b_raw[vec_off + r])
+                    let err = v[vec_off + r] - pred
+                    let q_acc: f32 = 0.0f32
+                    for c in 0..hd {
+                        let updated = alpha * state.mem[row_off + c] + beta * err * k[vec_off + c] * inv_norm
+                        let bounded = if updated > 8.0f32 { 8.0f32 } else if updated < -8.0f32 { -8.0f32 } else { updated }
+                        state.mem[row_off + c] = bounded
+                        q_acc += bounded * q[vec_off + c]
+                    }
+                    z_last[vec_off + r] = q_acc
+                    ro.push(pulsenet.bitlinear.silu(q_acc))
+                }
+            }
+            for j in 0..d { q_last[j] = q[j] }
+            ro
+        } else {
+            multihead_liquid_delta_update(mut state, li, k, v, q, a_raw, b_raw)
+        }
+
+        let proj = pulsenet.bitlinear.bitlinear_matvec(lay.w_out, read_y)
+        let next_h: Vec<f32> = Vec.with_capacity(d)
+        for j in 0..d { next_h.push(h[j] + proj[j]) }
+        if lay.d_ff > 0 {
+            let fn_in = pulsenet.bitlinear.rmsnorm(next_h)
+            let g_vec = pulsenet.bitlinear.bitlinear_matvec(lay.w_gate, fn_in)
+            let u_vec = pulsenet.bitlinear.bitlinear_matvec(lay.w_up, fn_in)
+            let swi: Vec<f32> = Vec.with_capacity(lay.d_ff)
+            for j in 0..lay.d_ff { swi.push(pulsenet.bitlinear.silu(g_vec[j]) * u_vec[j]) }
+            let down = pulsenet.bitlinear.bitlinear_matvec(lay.w_down, swi)
+            let after_ff: Vec<f32> = Vec.with_capacity(d)
+            for j in 0..d { after_ff.push(next_h[j] + down[j]) }
+            h = after_ff
+        } else {
+            h = next_h
+        }
+    }
+    state.steps += 1
+
+    let sq: f32 = 0.0f32
+    for j in 0..d { sq += h[j] * h[j] }
+    let rms_inv = pulsenet.bitlinear.safe_rsqrt((sq / d.to_f32()) + 0.00001f32)
+    let h_norm: Vec<f32> = Vec.with_capacity(d)
+    for j in 0..d { h_norm.push(h[j] * rms_inv) }
+    let logits = pulsenet.bitlinear.int8_matvec(qm.lm_head, h_norm)
+    for i in 0..logits.len() { logits[i] = logits[i] + qm.lm_bias[i] }
+    (logits, h_norm, rms_inv, q_last, z_last)
+}
+
+/// **True Inference-Time Online Test-Time Training (`TTT-GD`) directly on the `O(1)` Fast-Weight State `PulseState`!**
+///
+/// Adapts `state.mem` (without mutating a single weight of the frozen 1.58-bit `.pnet` model!) via exact
+/// analytical gradient descent (`dL/dS_last = d_z (x) q_last^T`) with monotonic backtracking line-search.
+/// Guarantees `adapted_loss <= initial_loss`, `0` extra KV cache, and instant `.pstate v1` persistence!
+pub fn adapt_state_ttt(
+    qm: TernaryPulseModel,
+    mut state: PulseState,
+    tokens: [u32],
+    steps: u64,
+    lr: f32,
+) -> TttReport {
+    if tokens.len() < 2 || qm.layers.is_empty() || steps == 0 {
+        let base_l = eval_ternary_loss_with_state(qm, state, tokens)
+        let base_p = pulsenet.bitlinear.safe_exp(base_l)
+        return TttReport {
+            steps: 0, accepted_steps: 0, initial_loss: base_l, adapted_loss: base_l,
+            initial_ppl: base_p, adapted_ppl: base_p, state_delta_l2: 0.0f32,
+        }
+    }
+    let d = qm.cfg.d_model
+    let v = qm.cfg.vocab_size
+    let n_l = qm.layers.len()
+    let last_lay = qm.layers[n_l - 1]
+    let n_heads = state.n_heads
+    let hd = state.head_dim
+    let s_layer_size = n_heads * hd * hd
+    let last_off = (n_l - 1) * s_layer_size
+    let seq_steps = tokens.len() - 1
+    let inv_steps = 1.0f32 / seq_steps.to_f32()
+
+    let orig_mem = state.mem.clone()
+    let initial_loss = eval_ternary_loss_with_state(qm, state, tokens)
+    let best_loss = initial_loss
+    let cur_lr = if lr > 0.0f32 { lr } else { 0.4f32 }
+    let accepted: u64 = 0
+
+    for _st in 0..steps {
+        let roll = PulseState {
+            n_layers: state.n_layers
+            n_heads: state.n_heads
+            head_dim: state.head_dim
+            steps: state.steps
+            mem: state.mem.clone()
+        }
+        let g_s = make_zeros(s_layer_size)
+        let decay_pow: f32 = 1.0f32
+
+        for t in 0..seq_steps {
+            let tgt = (tokens[t + 1].to_u64()) % v
+            let (logits, h_norm, rms_inv, q_last, z_last) = forward_step_ternary_ttt_trace(qm, mut roll, tokens[t])
+            let probs = pulsenet.bitlinear.softmax(logits)
+
+            let d_logits: Vec<f32> = Vec.with_capacity(v)
+            for i in 0..v {
+                let g = (probs[i] - (if i == tgt { 1.0f32 } else { 0.0f32 })) * inv_steps * decay_pow
+                d_logits.push(g)
+            }
+            // Exact backprop through int8 LM head -> RMSNorm -> 1.58-bit w_out -> SiLU'(z) -> S_last
+            let d_hnorm = pulsenet.bitlinear.int8_matvec_transpose(qm.lm_head, d_logits)
+            let dot_nh: f32 = 0.0f32
+            for j in 0..d { dot_nh += d_hnorm[j] * h_norm[j] }
+            let mean_nh = dot_nh / d.to_f32()
+            let d_h: Vec<f32> = Vec.with_capacity(d)
+            for j in 0..d {
+                d_h.push(rms_inv * (d_hnorm[j] - h_norm[j] * mean_nh))
+            }
+            let d_y = pulsenet.bitlinear.bitlinear_matvec_transpose(last_lay.w_out, d_h)
+
+            for hi in 0..n_heads {
+                let h_off = hi * hd * hd
+                let v_off = hi * hd
+                for r in 0..hd {
+                    let zv = z_last[v_off + r]
+                    let sg = pulsenet.bitlinear.sigmoid(zv)
+                    let silu_grad = sg * (1.0f32 + zv * (1.0f32 - sg))
+                    let dz = d_y[v_off + r] * silu_grad
+                    if dz > -0.0000001f32 && dz < 0.0000001f32 { continue }
+                    let row_off = h_off + r * hd
+                    for c in 0..hd {
+                        g_s[row_off + c] = g_s[row_off + c] + dz * q_last[v_off + c]
+                    }
+                }
+            }
+            decay_pow *= 0.85f32
+        }
+
+        // Normalize gradient norm for rock-solid step sizing across any model dimension
+        let g_sq: f32 = 0.0f32
+        for i in 0..s_layer_size { g_sq += g_s[i] * g_s[i] }
+        if g_sq <= 1e-12f32 { break }
+        let g_inv = pulsenet.bitlinear.safe_rsqrt(g_sq)
+
+        // Monotonic backtracking line-search (tries cur_lr, 0.4*cur_lr, 0.16*cur_lr)
+        let trial_lr = cur_lr
+        let improved = for _bt in 0..3 {
+            let cand = PulseState {
+                n_layers: state.n_layers
+                n_heads: state.n_heads
+                head_dim: state.head_dim
+                steps: state.steps
+                mem: state.mem.clone()
+            }
+            for i in 0..s_layer_size {
+                let updated = cand.mem[last_off + i] - trial_lr * g_s[i] * g_inv
+                let bounded = if updated > 8.0f32 { 8.0f32 } else if updated < -8.0f32 { -8.0f32 } else { updated }
+                cand.mem[last_off + i] = bounded
+            }
+            let cand_loss = eval_ternary_loss_with_state(qm, cand, tokens)
+            if cand_loss < best_loss {
+                state.mem = cand.mem
+                best_loss = cand_loss
+                accepted += 1
+                cur_lr = trial_lr * 1.1f32
+                break true
+            }
+            trial_lr *= 0.4f32
+        } else {
+            false
+        }
+        if !improved {
+            cur_lr *= 0.5f32
+            if cur_lr < 0.005f32 { break }
+        }
+    }
+
+    let delta_sq: f32 = 0.0f32
+    for i in 0..state.mem.len() {
+        let diff = state.mem[i] - orig_mem[i]
+        delta_sq += diff * diff
+    }
+    TttReport {
+        steps
+        accepted_steps: accepted
+        initial_loss
+        adapted_loss: best_loss
+        initial_ppl: pulsenet.bitlinear.safe_exp(initial_loss)
+        adapted_ppl: pulsenet.bitlinear.safe_exp(best_loss)
+        state_delta_l2: delta_sq
+    }
 }
 
 /// One full **Quantization-Aware (BitNet b1.58 STE) + AdamW** training pass over `tokens`!

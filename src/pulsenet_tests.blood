@@ -43,7 +43,7 @@ test "model: Multi-Head STE QAT + AdamW converges WITH deployed 1.58-bit ternary
 test "server: Neural Lab HTTP endpoints (/health, /stats, /v1/train, /v1/generate, /v1/draft, /ui)" {
     let cfg = pulsenet.model.PulseConfig { vocab_size: 128, d_model: 16, n_layers: 1, n_heads: 4, seed: 11 }
     let srv = pulsenet.server.PulseServer.new(cfg)
-    assert pulsenet.server.handle_request(mut srv, "GET", "/health", "").body.contains("Tri-LDS-v5-Hybrid-1.58bit")
+    assert pulsenet.server.handle_request(mut srv, "GET", "/health", "").body.contains("Tri-LDS-v5-TTT-1.58bit")
     assert pulsenet.server.handle_request(mut srv, "POST", "/v1/codec/bench", "").body.contains("\"rgb_compression\":\"192x\"")
     assert pulsenet.server.handle_request(mut srv, "GET", "/v1/state/info", "").body.contains("\"format\":\"PSTATE01\"")
     assert pulsenet.server.handle_request(mut srv, "POST", "/v1/state/reset", "").body.contains("\"reset\":true")
@@ -93,7 +93,7 @@ test "server: Neural Lab HTTP endpoints (/health, /stats, /v1/train, /v1/generat
 }
 
 test "ffi: zero-Unsafe C-ABI exports match BitLinear ternary ops and BLAKE3 signing" {
-    assert pulsenet.ffi.pulsenet_version_abi() == 1400
+    assert pulsenet.ffi.pulsenet_version_abi() == 1500
     assert pulsenet.ffi.pulsenet_state_bytes(2, 32, 4) == 2048
     let trits: Vec<i8> = [1i8, -1i8, 0i8, 1i8]
     let packed: Vec<u8> = [0u8, 0u8]
@@ -464,15 +464,52 @@ test "verify: property proof that Bi-Pulse bidirectional embeddings are unit-nor
     }
 }
 
-test "onnx: Pure-Blood .pnet v3 -> standard ONNX opset 17 protobuf wire export" {
+test "onnx: Pure-Blood .pnet v3 -> standard ONNX opset 17 protobuf wire export (FP32 & Lossless INT8 + companion JSONs)" {
     let cfg = pulsenet.model.PulseConfig { vocab_size: 32, d_model: 16, n_layers: 2, n_heads: 4, d_ff: 32, seed: 42 }
     let qm = pulsenet.model.PulseModel.new(cfg).quantize_ternary()
-    let onnx = pulsenet.onnx.export_pnet_to_onnx_bytes(qm)
-    let bv = onnx.view_of()
+    let onnx_fp32 = pulsenet.onnx.export_pnet_to_onnx_bytes(qm)
+    let onnx_int8 = pulsenet.onnx.export_pnet_to_onnx_bytes_with_quant(qm, true)
+    let bv = onnx_fp32.view_of()
+    let bi = onnx_int8.view_of()
     // Protobuf field 1 (ir_version, varint) = tag 0x08, value 0x08 (IR v8)
     assert bv.len() > 2048
     assert bv[0] == 0x08u8 && bv[1] == 0x08u8
-    // Deterministic byte-exact export
-    let onnx2 = pulsenet.onnx.export_pnet_to_onnx_bytes(qm)
-    assert onnx2.len() == onnx.len()
+    assert bi[0] == 0x08u8 && bi[1] == 0x08u8
+    // Lossless INT8 ternary + per-row INT8 embed is strictly smaller than FP32!
+    assert bi.len() * 2 < bv.len()
+    // Companion config.json & tokenizer.json generation
+    let cfg_json = pulsenet.onnx.build_onnx_config_json(qm, pulsenet.onnx.OnnxConfigMeta { use_int8: true, has_tokenizer: true })
+    assert cfg_json.contains("\"int8-lossless-ternary\"") && cfg_json.contains("\"kv_cache_bytes\": 0")
+    let v = pulsenet.btok.BpeVocab.new_base("pulse-test")
+    let _ = v.add_merge(97u32, 98u32)
+    let tok_json = pulsenet.onnx.build_btok_tokenizer_json(v)
+    assert tok_json.contains("\"bloodtok-btok-v1\"") && tok_json.contains("[97,98,256]")
+}
+
+test "verify: property proof that online TTT-GD monotonically reduces or preserves loss on frozen 1.58-bit models (40 trials)" {
+    let cfg = pulsenet.model.PulseConfig { vocab_size: 32, d_model: 16, n_layers: 2, n_heads: 4, d_ff: 32, seed: 73 }
+    let qm = pulsenet.model.PulseModel.new(cfg).quantize_ternary()
+    let improved_count: u64 = 0
+    verify.property(seed: 6015, trials: 40) { mut t =>
+        let n = t.uint_span(4, 10)
+        let ids: Vec<u32> = Vec.with_capacity(n)
+        for _ in 0..n { ids.push(t.uint_span(0, 31).to_u32()) }
+        let st = pulsenet.model.PulseState.new(cfg)
+        let rep = pulsenet.model.adapt_state_ttt(qm, mut st, ids, 4, 0.5f32)
+        if rep.adapted_loss < rep.initial_loss { improved_count += 1 }
+        // Strict monotonicity + bounded state + NaN-free
+        let finite = rep.adapted_loss == rep.adapted_loss && rep.initial_loss == rep.initial_loss
+        finite && rep.adapted_loss <= rep.initial_loss + 1e-5f32 && st.mem.len() == 128
+    }
+    assert improved_count >= 30
+}
+
+test "server: POST /v1/adapt live inference-time online TTT-GD adaptation endpoint" {
+    let cfg = pulsenet.model.PulseConfig { vocab_size: 128, d_model: 16, n_layers: 2, n_heads: 4, d_ff: 32, seed: 55 }
+    let srv = pulsenet.server.PulseServer.new(cfg)
+    let resp = pulsenet.server.handle_request(mut srv, "POST", "/v1/adapt", "{\"text\":\"PulseNet learns online at inference time!\",\"steps\":4,\"lr\":0.5}")
+    assert resp.status == 200
+    assert resp.body.contains("\"mode\":\"ttt-gd-o1-state\"")
+    assert resp.body.contains("\"kv_cache_bytes\":0")
+    assert srv.live_state.l2_energy() > 0.0f32
 }

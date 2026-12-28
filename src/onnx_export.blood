@@ -142,6 +142,17 @@ priv fn make_tensor_i64(name: str, dims: [i64], data: [i64]) -> std.bytes.Bytes 
     t
 }
 
+priv fn make_tensor_i8(name: str, dims: [i64], data: [u8]) -> std.bytes.Bytes {
+    let raw = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0..data.len() { raw.push_byte(data[i]) }
+    let t = std.bytes.Bytes.with_capacity(64 + raw.len())
+    for i in 0..dims.len() { push_field_varint_i64(mut t, 1, dims[i]) }
+    push_field_varint(mut t, 2, 3) // INT8 = 3
+    push_field_str(mut t, 8, name)
+    push_field_bytes(mut t, 9, raw)
+    t
+}
+
 /// Unpack a 1.58-bit `TernaryMatrix` (`[rows, cols]`) directly into a transposed FP32 ONNX `TensorProto`
 /// (`[cols, rows]`) so ONNX `MatMul(x [1, cols], W_T [cols, rows])` executes with exact ternary parity!
 priv fn make_ternary_transposed_tensor(name: str, m: pulsenet.bitlinear.TernaryMatrix) -> std.bytes.Bytes {
@@ -175,6 +186,115 @@ priv fn make_ternary_transposed_tensor(name: str, m: pulsenet.bitlinear.TernaryM
     tproto
 }
 
+/// Emit a **100% mathematically lossless** INT8 transposed `TernaryMatrix` (`{-1, 0, +1}` -> 1 byte/weight,
+/// `4x` smaller than FP32 with ZERO quantization error!) plus `DequantizeLinear` node (`scale = m.scale`, `zp = 0`).
+priv fn emit_ternary_weight(
+    mut graph: std.bytes.Bytes,
+    name: str,
+    m: pulsenet.bitlinear.TernaryMatrix,
+    use_int8: bool,
+) {
+    if !use_int8 {
+        push_field_bytes(mut graph, 5, make_ternary_transposed_tensor(name, m))
+        return
+    }
+    let rows = m.rows
+    let cols = m.cols
+    let total = rows * cols
+    let trits = pulsenet.bitlinear.unpack_trits(m.packed, total)
+    let raw = std.bytes.Bytes.with_capacity(total)
+    for c in 0..cols {
+        for r in 0..rows {
+            let t = trits[r * cols + c]
+            if t > 0i8 {
+                raw.push_byte(1u8)
+            } else if t < 0i8 {
+                raw.push_byte(255u8) // -1 in two's complement int8
+            } else {
+                raw.push_byte(0u8)
+            }
+        }
+    }
+    let q_name = "${name}_i8"
+    let s_name = "${name}_sc"
+    let tproto = std.bytes.Bytes.with_capacity(64 + raw.len())
+    push_field_varint_i64(mut tproto, 1, cols.to_i64())
+    push_field_varint_i64(mut tproto, 1, rows.to_i64())
+    push_field_varint(mut tproto, 2, 3) // INT8 = 3
+    push_field_str(mut tproto, 8, q_name)
+    push_field_bytes(mut tproto, 9, raw)
+    push_field_bytes(mut graph, 5, tproto)
+    push_field_bytes(mut graph, 5, make_tensor_f32(s_name, [], [m.scale]))
+    push_field_bytes(mut graph, 1, make_node(
+        "DequantizeLinear",
+        "${name}_dq",
+        [q_name.clone(), s_name.clone(), "c_zp0"],
+        [name.clone()],
+        []
+    ))
+}
+
+/// Emit per-row symmetric INT8 quantized token embedding lookup (`4x` smaller than FP32, reads only 1 row/token!).
+priv fn emit_embed_lookup(
+    mut graph: std.bytes.Bytes,
+    embed: [f32],
+    v_sz: u64,
+    d: u64,
+    use_int8: bool,
+) {
+    if !use_int8 {
+        push_field_bytes(mut graph, 5, make_tensor_f32("embed_w", [v_sz.to_i64(), d.to_i64()], embed))
+        push_field_bytes(mut graph, 1, make_node("Gather", "embed_gather", ["embed_w", "token_id"], ["x_0"], [
+            make_attr_int("axis", 0i64)
+        ]))
+        return
+    }
+    let raw_q = std.bytes.Bytes.with_capacity(v_sz * d)
+    let scales: Vec<f32> = Vec.with_capacity(v_sz)
+    for r in 0..v_sz {
+        let base = r * d
+        let max_abs: f32 = 0.0f32
+        for c in 0..d {
+            let v = embed[base + c]
+            let av = if v < 0.0f32 { 0.0f32 - v } else { v }
+            if av > max_abs { max_abs = av }
+        }
+        let sc: f32 = if max_abs > 1e-8f32 { max_abs / 127.0f32 } else { 1.0f32 }
+        scales.push(sc)
+        let inv_sc: f32 = 1.0f32 / sc
+        for c in 0..d {
+            let scaled = embed[base + c] * inv_sc
+            let qi: i64 = if scaled >= 0.0f32 {
+                (scaled + 0.5f32).to_i64()
+            } else {
+                0i64 - ((0.0f32 - scaled) + 0.5f32).to_i64()
+            }
+            let clamped: i64 = if qi > 127i64 { 127i64 } else if qi < -127i64 { -127i64 } else { qi }
+            let ub: u8 = if clamped < 0i64 { (clamped + 256i64).to_u8() } else { clamped.to_u8() }
+            raw_q.push_byte(ub)
+        }
+    }
+    let tproto = std.bytes.Bytes.with_capacity(64 + raw_q.len())
+    push_field_varint_i64(mut tproto, 1, v_sz.to_i64())
+    push_field_varint_i64(mut tproto, 1, d.to_i64())
+    push_field_varint(mut tproto, 2, 3) // INT8 = 3
+    push_field_str(mut tproto, 8, "embed_q")
+    push_field_bytes(mut tproto, 9, raw_q)
+    push_field_bytes(mut graph, 5, tproto)
+    push_field_bytes(mut graph, 5, make_tensor_f32("embed_s", [v_sz.to_i64(), 1i64], scales))
+
+    push_field_bytes(mut graph, 1, make_node("Gather", "embed_gather_q", ["embed_q", "token_id"], ["x0_q"], [
+        make_attr_int("axis", 0i64)
+    ]))
+    push_field_bytes(mut graph, 1, make_node("Cast", "embed_cast", ["x0_q"], ["x0_f"], [
+        make_attr_int("to", 1i64) // FLOAT = 1
+    ]))
+    push_field_bytes(mut graph, 1, make_node("Gather", "embed_gather_s", ["embed_s", "token_id"], ["x0_s"], [
+        make_attr_int("axis", 0i64)
+    ]))
+    push_field_bytes(mut graph, 1, make_node("Mul", "embed_dequant", ["x0_f", "x0_s"], ["x_0"], []))
+}
+
 /// Append exact ONNX opset-17 `RMSNorm(in_name) -> out_name` nodes (`x / sqrt(mean(x^2) + 1e-5)`).
 priv fn emit_rmsnorm(mut graph: std.bytes.Bytes, prefix: str, in_name: str, out_name: str) {
     let sq = "${prefix}_sq"
@@ -192,9 +312,10 @@ priv fn emit_rmsnorm(mut graph: std.bytes.Bytes, prefix: str, in_name: str, out_
 }
 
 /// Convert any verified `TernaryPulseModel` (`.pnet v3`) directly to standard ONNX (opset 17) bytes in Pure Blood!
-pub fn export_pnet_to_onnx_bytes(qm: pulsenet.model.TernaryPulseModel) -> std.bytes.Bytes {
+/// When `use_int8 = true`, all 1.58-bit ternary matrices are stored as **100% lossless INT8 `{-1, 0, +1}` + `DequantizeLinear`**
+/// and embeddings as per-row symmetric INT8 (`4x` smaller `.onnx` for browser WebGPU / WASM / NPU deployment!).
+pub fn export_pnet_to_onnx_bytes_with_quant(qm: pulsenet.model.TernaryPulseModel, use_int8: bool) -> std.bytes.Bytes {
     let cfg = qm.cfg
-    let v_sz = cfg.vocab_size.to_i64()
     let d = cfg.d_model.to_i64()
     let n_l = cfg.n_layers
     let h = cfg.n_heads.to_i64()
@@ -212,7 +333,9 @@ pub fn export_pnet_to_onnx_bytes(qm: pulsenet.model.TernaryPulseModel) -> std.by
     push_field_bytes(mut graph, 12, make_value_info("state_out", 1, [n_l.to_i64(), h, hd, hd]))
 
     // --- Shared Scalar & Shape Initializers ---
-    push_field_bytes(mut graph, 5, make_tensor_f32("embed_w", [v_sz, d], qm.embed))
+    if use_int8 {
+        push_field_bytes(mut graph, 5, make_tensor_i8("c_zp0", [], [0u8]))
+    }
     push_field_bytes(mut graph, 5, make_tensor_f32("c_eps", [1i64], [1e-5f32]))
     push_field_bytes(mut graph, 5, make_tensor_f32("c_02", [1i64], [0.2f32]))
     push_field_bytes(mut graph, 5, make_tensor_f32("c_078", [1i64], [0.78f32]))
@@ -232,10 +355,8 @@ pub fn export_pnet_to_onnx_bytes(qm: pulsenet.model.TernaryPulseModel) -> std.by
     }
     push_field_bytes(mut graph, 5, make_tensor_f32("c_head_alpha_bias", [h, 1i64, 1i64], h_biases))
 
-    // --- Token Embedding Gather: [1] -> [1, D] ---
-    push_field_bytes(mut graph, 1, make_node("Gather", "embed_gather", ["embed_w", "token_id"], ["x_0"], [
-        make_attr_int("axis", 0i64)
-    ]))
+    // --- Token Embedding Gather: [1] -> [1, D] (FP32 or Per-Row INT8) ---
+    emit_embed_lookup(mut graph, qm.embed, cfg.vocab_size, cfg.d_model, use_int8)
 
     let state_out_names: Vec<str> = Vec.with_capacity(n_l)
 
@@ -249,13 +370,13 @@ pub fn export_pnet_to_onnx_bytes(qm: pulsenet.model.TernaryPulseModel) -> std.by
         let idx_name = "${p}_idx"
         push_field_bytes(mut graph, 5, make_tensor_i64(idx_name, [], [l.to_i64()]))
 
-        // Unpack all 1.58-bit Ternary projections (transposed [in, out]) directly into ONNX initializers!
-        push_field_bytes(mut graph, 5, make_ternary_transposed_tensor("${p}_wk", lay.w_k))
-        push_field_bytes(mut graph, 5, make_ternary_transposed_tensor("${p}_wv", lay.w_v))
-        push_field_bytes(mut graph, 5, make_ternary_transposed_tensor("${p}_wq", lay.w_q))
-        push_field_bytes(mut graph, 5, make_ternary_transposed_tensor("${p}_wa", lay.w_alpha))
-        push_field_bytes(mut graph, 5, make_ternary_transposed_tensor("${p}_wb", lay.w_beta))
-        push_field_bytes(mut graph, 5, make_ternary_transposed_tensor("${p}_wo", lay.w_out))
+        // Unpack all 1.58-bit Ternary projections (FP32 or Lossless INT8 DequantizeLinear)!
+        emit_ternary_weight(mut graph, "${p}_wk", lay.w_k, use_int8)
+        emit_ternary_weight(mut graph, "${p}_wv", lay.w_v, use_int8)
+        emit_ternary_weight(mut graph, "${p}_wq", lay.w_q, use_int8)
+        emit_ternary_weight(mut graph, "${p}_wa", lay.w_alpha, use_int8)
+        emit_ternary_weight(mut graph, "${p}_wb", lay.w_beta, use_int8)
+        emit_ternary_weight(mut graph, "${p}_wo", lay.w_out, use_int8)
 
         // 1. Pre-norm + Q/K/V/Alpha/Beta projections
         emit_rmsnorm(mut graph, "${p}_n1", x_in, "${p}_xn")
@@ -313,9 +434,9 @@ pub fn export_pnet_to_onnx_bytes(qm: pulsenet.model.TernaryPulseModel) -> std.by
 
         // 4. Optional 1.58-bit SwiGLU FFN (`Tri-LDS v3`)
         if d_ff > 0 {
-            push_field_bytes(mut graph, 5, make_ternary_transposed_tensor("${p}_wg", lay.w_gate))
-            push_field_bytes(mut graph, 5, make_ternary_transposed_tensor("${p}_wu", lay.w_up))
-            push_field_bytes(mut graph, 5, make_ternary_transposed_tensor("${p}_wd", lay.w_down))
+            emit_ternary_weight(mut graph, "${p}_wg", lay.w_gate, use_int8)
+            emit_ternary_weight(mut graph, "${p}_wu", lay.w_up, use_int8)
+            emit_ternary_weight(mut graph, "${p}_wd", lay.w_down, use_int8)
 
             emit_rmsnorm(mut graph, "${p}_n2", h_mid, "${p}_fnin")
             push_field_bytes(mut graph, 1, make_node("MatMul", "${p}_mm_g", ["${p}_fnin", "${p}_wg"], ["${p}_g"], []))
@@ -342,25 +463,153 @@ pub fn export_pnet_to_onnx_bytes(qm: pulsenet.model.TernaryPulseModel) -> std.by
     let model = std.bytes.Bytes.with_capacity(128 + graph.len())
     push_field_varint(mut model, 1, 8) // ir_version = 8
     push_field_str(mut model, 2, "PulseNet-Blood")
-    push_field_str(mut model, 3, "1.4.0")
+    push_field_str(mut model, 3, "1.5.0")
     push_field_bytes(mut model, 7, graph)
     push_field_bytes(mut model, 8, opset)
     model
 }
 
-/// Load a BLAKE3-verified `.pnet v3` checkpoint and export directly to a standard `.onnx` file in Pure Blood!
-pub fn export_pnet_file_to_onnx(pnet_path: str, onnx_path: str) -> u64
+/// Default FP32 ONNX export helper (backwards-compatible with v1.4.0 API).
+pub fn export_pnet_to_onnx_bytes(qm: pulsenet.model.TernaryPulseModel) -> std.bytes.Bytes {
+    export_pnet_to_onnx_bytes_with_quant(qm, false)
+}
+
+/// Companion metadata flags for ONNX `config.json` generation.
+@derive(Copy, Eq, Show)
+pub struct OnnxConfigMeta {
+    pub use_int8: bool = false
+    pub has_tokenizer: bool = false
+}
+
+/// Named options for Pure-Blood `.pnet v3 -> .onnx` + companion file export (`config.json`, `tokenizer.json`).
+pub struct OnnxExportOptions {
+    pub pnet_path: str
+    pub onnx_path: str
+    pub config_path: str = ""
+    pub tok_btok_path: str = ""
+    pub tok_json_path: str = ""
+    pub use_int8: bool = false
+}
+
+/// Emit standard ONNX companion `config.json` metadata required by external ONNX runtimes,
+/// browser `onnxruntime-web` apps, and model registries (zero external deps!).
+pub fn build_onnx_config_json(qm: pulsenet.model.TernaryPulseModel, meta: OnnxConfigMeta) -> str {
+    let cfg = qm.cfg
+    let hd = cfg.head_dim()
+    let qstr = if meta.use_int8 { "int8-lossless-ternary" } else { "fp32" }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\n  \"model_type\": \"pulsenet-trilds-v3\",\n  \"exporter\": \"PulseNet-Blood 1.5.0\",\n  \"opset_version\": 17,\n  \"quantization\": \"")
+    out.push_str(qstr)
+    out.push_str("\",\n  \"vocab_size\": ")
+    out.push_u64(cfg.vocab_size)
+    out.push_str(",\n  \"d_model\": ")
+    out.push_u64(cfg.d_model)
+    out.push_str(",\n  \"n_layers\": ")
+    out.push_u64(cfg.n_layers)
+    out.push_str(",\n  \"n_heads\": ")
+    out.push_u64(cfg.n_heads)
+    out.push_str(",\n  \"head_dim\": ")
+    out.push_u64(hd)
+    out.push_str(",\n  \"d_ff\": ")
+    out.push_u64(cfg.d_ff)
+    out.push_str(",\n  \"state_shape\": [")
+    out.push_u64(cfg.n_layers)
+    out.push_str(", ")
+    out.push_u64(cfg.n_heads)
+    out.push_str(", ")
+    out.push_u64(hd)
+    out.push_str(", ")
+    out.push_u64(hd)
+    out.push_str("],\n  \"kv_cache_bytes\": 0,\n  \"pooling\": \"mean-l2norm\",\n  \"mrl_dimensions\": [128, 256, 384, 512, 768],\n  \"has_tokenizer_json\": ")
+    if meta.has_tokenizer { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\n  \"inputs\": {\"token_id\": \"INT64[1]\", \"state_in\": \"FLOAT[n_layers,n_heads,head_dim,head_dim]\"},\n  \"outputs\": {\"hidden_norm\": \"FLOAT[1,d_model]\", \"state_out\": \"FLOAT[n_layers,n_heads,head_dim,head_dim]\"}\n}\n")
+    out.to_str() ?? "{}"
+}
+
+/// Convert a BloodTok `.btok` BPE vocabulary directly into a portable JSON companion file (`tokenizer.json`)
+/// so Browser WebGPU/WASM, Python, Node.js, Rust, and C# can tokenize identically without installing `bloodtok`!
+pub fn build_btok_tokenizer_json(v: pulsenet.btok.BpeVocab) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + v.merge_list.len() * 18)
+    out.push_str("{\n  \"format\": \"bloodtok-btok-v1\",\n  \"name\": ")
+    pulsenet.bitlinear.push_json_str(mut out, v.name)
+    out.push_str(",\n  \"vocab_size\": ")
+    out.push_u64(v.vocab_size())
+    out.push_str(",\n  \"byte_level\": true,\n  \"merges\": [")
+    for i in 0..v.merge_list.len() {
+        let m = v.merge_list[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        out.push_u64(m.0.to_u64())
+        out.push_byte(',')
+        out.push_u64(m.1.to_u64())
+        out.push_byte(',')
+        out.push_u64(m.2.to_u64())
+        out.push_byte(']')
+    }
+    out.push_str("]\n}\n")
+    out.to_str() ?? "{}"
+}
+
+priv fn write_bytes_file(path: str, blob: std.bytes.Bytes) -> u64
     needs { std.sys.Fs }
     fails { pulsenet.model.PnetError }
 {
-    let qm = pulsenet.model.load_pnet_file(pnet_path)?
-    let blob = export_pnet_to_onnx_bytes(qm)
     let n = blob.len()
     let raw: Vec<u8> = Vec.with_capacity(n)
     let v = blob.view_of()
     for i in 0..n { raw.push(v[i]) }
-    if (try std.sys.Fs.write(onnx_path, raw)).is_err() {
+    if (try std.sys.Fs.write(path, raw)).is_err() {
         fail pulsenet.model.PnetError.IoFailed
     }
+    n
+}
+
+priv fn write_str_file(path: str, text: str) -> u64
+    needs { std.sys.Fs }
+    fails { pulsenet.model.PnetError }
+{
+    let b = std.bytes.Bytes.from_vec(std.bytes.of_str(text))
+    write_bytes_file(path, b)?
+}
+
+/// Export a verified `.pnet v3` model to `.onnx` (FP32 or Lossless-Ternary INT8) plus standard ONNX companion
+/// `config.json` and optional `tokenizer.json` (from `.btok`) in 100% Pure Blood!
+pub fn export_pnet_bundle(opts: OnnxExportOptions) -> (u64, u64, u64)
+    needs { std.sys.Fs }
+    fails { pulsenet.model.PnetError }
+{
+    let qm = pulsenet.model.load_pnet_file(opts.pnet_path)?
+    let onnx_blob = if opts.use_int8 {
+        export_pnet_to_onnx_bytes_with_quant(qm, true)
+    } else {
+        export_pnet_to_onnx_bytes(qm)
+    }
+    let onnx_bytes = write_bytes_file(opts.onnx_path, onnx_blob)?
+
+    let tok_bytes: u64 = 0
+    let has_tok = false
+    if !opts.tok_btok_path.is_empty() && !opts.tok_json_path.is_empty() {
+        if (try pulsenet.btok.load_btok_file(opts.tok_btok_path)).ok() is .Some(vocab) {
+            let tjson = build_btok_tokenizer_json(vocab)
+            tok_bytes = write_str_file(opts.tok_json_path, tjson)?
+            has_tok = true
+        }
+    }
+
+    let cfg_bytes: u64 = 0
+    if !opts.config_path.is_empty() {
+        let cjson = build_onnx_config_json(qm, OnnxConfigMeta { use_int8: opts.use_int8, has_tokenizer: has_tok })
+        cfg_bytes = write_str_file(opts.config_path, cjson)?
+    }
+    (onnx_bytes, cfg_bytes, tok_bytes)
+}
+
+/// Load a BLAKE3-verified `.pnet v3` checkpoint and export directly to a standard FP32 `.onnx` file in Pure Blood!
+pub fn export_pnet_file_to_onnx(pnet_path: str, onnx_path: str) -> u64
+    needs { std.sys.Fs }
+    fails { pulsenet.model.PnetError }
+{
+    let opts = OnnxExportOptions { pnet_path: pnet_path.clone(), onnx_path: onnx_path.clone() }
+    let (n, _, _) = export_pnet_bundle(opts)?
     n
 }

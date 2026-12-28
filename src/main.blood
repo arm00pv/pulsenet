@@ -19,7 +19,7 @@ priv fn has_flag(args: [str], flag: str) -> bool {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    print_line("PulseNet v1.4.0 — Pure-Blood .pnet->.onnx Converter, Bi-Pulse 1.58-bit Tri-LDS, BloodHIP GPU & SIMD Edge (Native Blood)")?
+    print_line("PulseNet v1.5.0 — Online TTT-GD + Pure-Blood INT8 .pnet->.onnx + Bi-Pulse 1.58-bit Tri-LDS + BloodHIP GPU (Native Blood)")?
     print_line("")?
     print_line("Usage: pulsenet <command> [options]")?
     print_line("")?
@@ -29,7 +29,8 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_line("  codec-eval  --pcodec F.pcodec [--json]                     Evaluate a BLAKE3-verified Learned Neural FSQ Codec (.pcodec v1)")?
     print_line("  train     <file> [--epochs 40] [--heads 4] [--out F.pnet]  Train on CPU in pure Blood & save BLAKE3 .pnet v3")?
     print_line("  train-gpu [--mode lm|embed] [--corpus F] [--out F.pnet]    Orchestrate zero-PyTorch BloodHIP native AMD ROCm GPU training")?
-    print_line("  export-onnx --model F.pnet --out F.onnx                    Convert ANY .pnet v3 checkpoint to standard ONNX (opset 17, Pure Blood!)")?
+    print_line("  adapt     --model F.pnet --text TEXT [--tokenizer T.btok] [--steps 6] [--lr 0.5] [--state-in S] [--state-out S]")?
+    print_line("  export-onnx --model F.pnet --out F.onnx [--quant int8|fp32] [--tokenizer T.btok] [--bundle-dir DIR]")?
     print_line("  generate --model F.pnet --prompt TEXT [--max-tokens 48] [--state-in S.pstate] [--state-out S.pstate]")?
     print_line("  serve    [--port 8795] [--d-model 32] [--layers 2] [--heads 4]")?
     print_line("  version")?
@@ -219,7 +220,7 @@ pub fn main() -> u8 {
                 print_usage()?
             } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
                 let abi = pulsenet.ffi.pulsenet_version_abi()
-                print_line("pulsenet 1.4.0 (abi=${abi}, Pure-Blood .pnet->.onnx + Bi-Pulse + 5.5x BitLinear + OpenAI MRL + Bundled SIMD Edge)")?
+                print_line("pulsenet 1.5.0 (abi=${abi}, Online TTT-GD + Pure-Blood INT8 .pnet->.onnx + Bi-Pulse + 5.5x BitLinear + OpenAI MRL)")?
             } else if cmd == "embed" {
                 let model_path = "model.pnet"
                 let tok_path = ""
@@ -444,9 +445,94 @@ pub fn main() -> u8 {
                 } else {
                     print_line("  Run on ROCm : ./bloodhip-train ${corpus} ${out_path} ${steps}")?
                 }
+            } else if cmd == "adapt" {
+                let model_path = ""
+                let tok_path = ""
+                let text = ""
+                let file_path = ""
+                let state_in = ""
+                let state_out = ""
+                let steps: u64 = 6
+                let lr: f32 = 0.5f32
+                let i: u64 = 1
+                while i < args.len() {
+                    if args[i] == "--model" && i + 1 < args.len() {
+                        model_path = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--tokenizer" && i + 1 < args.len() {
+                        tok_path = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--text" && i + 1 < args.len() {
+                        text = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--file" && i + 1 < args.len() {
+                        file_path = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--state-in" && i + 1 < args.len() {
+                        state_in = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--state-out" && i + 1 < args.len() {
+                        state_out = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--steps" && i + 1 < args.len() {
+                        steps = std.num.max(1u64, std.num.parse_u64(args[i + 1]) ?? 6)
+                        i += 2
+                    } else if args[i] == "--lr" && i + 1 < args.len() {
+                        let lr_d = std.num.parse_f64(args[i + 1]) ?? 0.5
+                        lr = lr_d.to_f32()
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                if !file_path.is_empty() {
+                    if (try std.sys.Fs.read_text(file_path)).ok() is .Some(ftxt) {
+                        text = ftxt
+                    }
+                }
+                if model_path.is_empty() || text.is_empty() {
+                    print_line("Usage: pulsenet adapt --model F.pnet --text TEXT [--tokenizer T.btok] [--steps 6] [--lr 0.5] [--state-in S.pstate] [--state-out S.pstate]")?
+                    exit_code = 1
+                } else {
+                    match try pulsenet.model.load_pnet_file(model_path) {
+                        .Ok(qm) => {
+                            let vocab_opt: Option<pulsenet.btok.BpeVocab> = if !tok_path.is_empty() {
+                                (try pulsenet.btok.load_btok_file(tok_path)).ok()
+                            } else {
+                                .None
+                            }
+                            let st = if !state_in.is_empty() {
+                                match try pulsenet.model.load_pstate_file(state_in) {
+                                    .Ok(loaded_st) => loaded_st
+                                    .Err(_) => pulsenet.model.PulseState.new(qm.cfg)
+                                }
+                            } else {
+                                pulsenet.model.PulseState.new(qm.cfg)
+                            }
+                            let ids = match vocab_opt {
+                                .Some(v) => pulsenet.btok.encode_bpe(v, text)
+                                .None => pulsenet.model.bytes_to_ids(text)
+                            }
+                            let rep = pulsenet.model.adapt_state_ttt(qm, mut st, ids, steps, lr)
+                            if !state_out.is_empty() {
+                                let sb = pulsenet.model.save_pstate_file(st, state_out)?
+                                print_line("PulseNet Online TTT-GD OK (${ids.len()} tok, ${rep.accepted_steps}/${rep.steps} steps) | loss ${rep.initial_loss} -> ${rep.adapted_loss} | ppl ${rep.initial_ppl} -> ${rep.adapted_ppl} | saved ${sb} B BLAKE3 .pstate -> `${state_out}`")?
+                            } else {
+                                print_line("PulseNet Online TTT-GD OK (${ids.len()} tok, ${rep.accepted_steps}/${rep.steps} steps) | loss ${rep.initial_loss} -> ${rep.adapted_loss} | ppl ${rep.initial_ppl} -> ${rep.adapted_ppl} | O(1) state=${st.state_bytes()} B")?
+                            }
+                        }
+                        .Err(_) => {
+                            print_line("pulsenet: failed to load verified .pnet checkpoint `${model_path}`")?
+                            exit_code = 1
+                        }
+                    }
+                }
             } else if cmd == "export-onnx" {
                 let model_path = ""
                 let out_path = "pulsenet.onnx"
+                let tok_path = ""
+                let bundle_dir = ""
+                let use_int8 = false
                 let i: u64 = 1
                 while i < args.len() {
                     if args[i] == "--model" && i + 1 < args.len() {
@@ -455,17 +541,46 @@ pub fn main() -> u8 {
                     } else if args[i] == "--out" && i + 1 < args.len() {
                         out_path = args[i + 1].clone()
                         i += 2
+                    } else if args[i] == "--tokenizer" && i + 1 < args.len() {
+                        tok_path = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--bundle-dir" && i + 1 < args.len() {
+                        bundle_dir = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--quant" && i + 1 < args.len() {
+                        use_int8 = (args[i + 1] == "int8")
+                        i += 2
+                    } else if args[i] == "--int8" {
+                        use_int8 = true
+                        i += 1
                     } else {
                         i += 1
                     }
                 }
                 if model_path.is_empty() {
-                    print_line("Usage: pulsenet export-onnx --model F.pnet --out F.onnx")?
+                    print_line("Usage: pulsenet export-onnx --model F.pnet --out F.onnx [--quant int8|fp32] [--tokenizer T.btok] [--bundle-dir DIR]")?
                     exit_code = 1
                 } else {
-                    match try pulsenet.onnx.export_pnet_file_to_onnx(model_path, out_path) {
-                        .Ok(nbytes) => {
-                            print_line("PulseNet Pure-Blood ONNX Export OK -> `${out_path}` (${nbytes} B, opset 17, 0 KV cache, zero Python!)")?
+                    let final_onnx = if !bundle_dir.is_empty() { "${bundle_dir}/model.onnx" } else { out_path.clone() }
+                    let final_cfg = if !bundle_dir.is_empty() { "${bundle_dir}/config.json" } else { "${out_path}.config.json" }
+                    let final_tok = if !tok_path.is_empty() {
+                        if !bundle_dir.is_empty() { "${bundle_dir}/tokenizer.json" } else { "${out_path}.tokenizer.json" }
+                    } else {
+                        ""
+                    }
+                    let qtag = if use_int8 { "int8-lossless-ternary" } else { "fp32" }
+                    let opts = pulsenet.onnx.OnnxExportOptions {
+                        pnet_path: model_path.clone()
+                        onnx_path: final_onnx.clone()
+                        config_path: final_cfg
+                        tok_btok_path: tok_path
+                        tok_json_path: final_tok
+                        use_int8
+                    }
+                    match try pulsenet.onnx.export_pnet_bundle(opts) {
+                        .Ok(sz) => {
+                            let tok_info = if sz.2 > 0 { " + tokenizer.json (${sz.2} B)" } else { "" }
+                            print_line("PulseNet Pure-Blood ONNX Export OK (${qtag}, opset 17, 0 KV cache, zero Python!) -> `${final_onnx}` (${sz.0} B) + config.json (${sz.1} B)${tok_info}")?
                         }
                         .Err(_) => {
                             print_line("pulsenet: failed to export `${model_path}` to ONNX")?
