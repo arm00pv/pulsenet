@@ -81,6 +81,8 @@ typedef struct {
 
 typedef struct {
     uint32_t vocab_size, d_model, n_layers, n_heads, d_ff, seed;
+    int householder;
+    int bi_head;
     float *embed;
     TernaryLayer *layers;
     Int8Matrix lm_head;
@@ -578,13 +580,16 @@ static int load_pnet(const char *path, PulseModel *m) {
     if (memcmp(buf, "PNET", 4) != 0) { free(buf); return -4; }
     size_t pos = 4;
     uint32_t ver = rd_u32(buf, &pos);
-    if (ver != 2 && ver != 3) { free(buf); return -5; }
+    if (ver != 2 && ver != 3 && ver != 4) { free(buf); return -5; }
     m->vocab_size = rd_u32(buf, &pos);
     m->d_model = rd_u32(buf, &pos);
     m->n_layers = rd_u32(buf, &pos);
     m->n_heads = rd_u32(buf, &pos);
-    m->d_ff = (ver == 3) ? rd_u32(buf, &pos) : 0;
+    m->d_ff = (ver >= 3) ? rd_u32(buf, &pos) : 0;
     m->seed = rd_u32(buf, &pos);
+    uint32_t flags = (ver == 4) ? rd_u32(buf, &pos) : 0;
+    m->householder = ((flags & 1u) != 0u) ? 1 : 0;
+    m->bi_head = ((flags & 2u) != 0u) ? 1 : 0;
 
     size_t emb_n = (size_t)m->vocab_size * m->d_model;
     m->embed = (float *)malloc(emb_n * sizeof(float));
@@ -627,7 +632,8 @@ static float sigmoidf(float x) {
 
 static void forward_step_hidden(const PulseModel *m, float *state, uint32_t tok, float *out_hnorm, float *scratch) {
     uint32_t d = m->d_model, H = m->n_heads, hd = d / H, dff = m->d_ff;
-    float inv_norm = 1.0f / ((float)hd + 1.0f);
+    float inv_norm = m->householder ? 1.0f : (1.0f / ((float)hd + 1.0f));
+    float beta_span = m->householder ? 1.92f : 0.46f;
     float *h = scratch;
     float *xn = h + d;
     float *k_raw = xn + d;
@@ -659,16 +665,22 @@ static void forward_step_hidden(const PulseModel *m, float *state, uint32_t tok,
             float *S = lstate + (size_t)hi * hd * hd;
             uint32_t off = hi * hd;
             float h_bias = 1.8f - (float)hi * 0.45f;
+            float k_scale = 1.0f;
+            if (m->householder) {
+                float ksq = 0.0f;
+                for (uint32_t c = 0; c < hd; c++) ksq += k[off + c] * k[off + c];
+                k_scale = 1.0f / sqrtf(ksq + 1e-6f);
+            }
             for (uint32_t r = 0; r < hd; r++) {
                 float *row = S + (size_t)r * hd;
                 float pred = 0.0f;
-                for (uint32_t c = 0; c < hd; c++) pred += row[c] * k[off + c];
+                for (uint32_t c = 0; c < hd; c++) pred += row[c] * (k[off + c] * k_scale);
                 float alpha = 0.2f + 0.78f * sigmoidf(a_raw[off + r] + h_bias);
-                float beta = 0.04f + 0.46f * sigmoidf(b_raw[off + r]);
+                float beta = 0.04f + beta_span * sigmoidf(b_raw[off + r]);
                 float err = v[off + r] - pred;
                 float q_acc = 0.0f;
                 for (uint32_t c = 0; c < hd; c++) {
-                    float u = alpha * row[c] + beta * err * k[off + c] * inv_norm;
+                    float u = alpha * row[c] + beta * err * (k[off + c] * k_scale) * inv_norm;
                     if (u > 8.0f) u = 8.0f;
                     else if (u < -8.0f) u = -8.0f;
                     row[c] = u;
@@ -692,6 +704,100 @@ static void forward_step_hidden(const PulseModel *m, float *state, uint32_t tok,
     rmsnorm(h, out_hnorm, d);
 }
 
+/* Full-sequence Split-Head Untied Bidirectional `Bi-Head Tri-LDS v4` (`h < H/2` Fwd, `h >= H/2` Bwd) */
+static void forward_sequence_bihead(const PulseModel *m, const uint32_t *pids, size_t n,
+                                    float *out_seq, float *scratch) {
+    uint32_t d = m->d_model, H = m->n_heads, hd = d / H, dff = m->d_ff;
+    uint32_t h_half = H >> 1;
+    float inv_norm = m->householder ? 1.0f : (1.0f / ((float)hd + 1.0f));
+    float beta_span = m->householder ? 1.92f : 0.46f;
+    float *xn = scratch;
+    float *k_raw = xn + d;
+    float *q_raw = k_raw + d;
+    float *proj = q_raw + d;
+    float *g_vec = proj + d;
+    float *u_vec = g_vec + (dff > 0 ? dff : 1);
+
+    float *K = (float *)malloc(n * d * sizeof(float));
+    float *V = (float *)malloc(n * d * sizeof(float));
+    float *Q = (float *)malloc(n * d * sizeof(float));
+    float *A = (float *)malloc(n * d * sizeof(float));
+    float *B = (float *)malloc(n * d * sizeof(float));
+    float *Y = (float *)malloc(n * d * sizeof(float));
+    float *S = (float *)malloc((size_t)H * hd * hd * sizeof(float));
+
+    for (size_t t = 0; t < n; t++) {
+        memcpy(out_seq + t * d, m->embed + (size_t)(pids[t] % m->vocab_size) * d, d * sizeof(float));
+    }
+    for (uint32_t l = 0; l < m->n_layers; l++) {
+        const TernaryLayer *lay = &m->layers[l];
+        for (size_t t = 0; t < n; t++) {
+            rmsnorm(out_seq + t * d, xn, d);
+            bitlinear_matvec(&lay->w_k, xn, k_raw); rmsnorm(k_raw, K + t * d, d);
+            bitlinear_matvec(&lay->w_v, xn, V + t * d);
+            bitlinear_matvec(&lay->w_q, xn, q_raw); rmsnorm(q_raw, Q + t * d, d);
+            bitlinear_matvec(&lay->w_alpha, xn, A + t * d);
+            bitlinear_matvec(&lay->w_beta, xn, B + t * d);
+        }
+        memset(S, 0, (size_t)H * hd * hd * sizeof(float));
+        for (uint32_t hi = 0; hi < H; hi++) {
+            int is_bwd = (hi >= h_half);
+            float *Sh = S + (size_t)hi * hd * hd;
+            uint32_t off = hi * hd;
+            float h_bias = 1.8f - (float)hi * 0.45f;
+            for (size_t s = 0; s < n; s++) {
+                size_t t = is_bwd ? (n - 1 - s) : s;
+                const float *kt = K + t * d + off;
+                const float *vt = V + t * d + off;
+                const float *qt = Q + t * d + off;
+                const float *at = A + t * d + off;
+                const float *bt = B + t * d + off;
+                float *yt = Y + t * d + off;
+                float k_scale = 1.0f;
+                if (m->householder) {
+                    float ksq = 0.0f;
+                    for (uint32_t c = 0; c < hd; c++) ksq += kt[c] * kt[c];
+                    k_scale = 1.0f / sqrtf(ksq + 1e-6f);
+                }
+                for (uint32_t r = 0; r < hd; r++) {
+                    float *row = Sh + (size_t)r * hd;
+                    float pred = 0.0f;
+                    for (uint32_t c = 0; c < hd; c++) pred += row[c] * (kt[c] * k_scale);
+                    float alpha = 0.2f + 0.78f * sigmoidf(at[r] + h_bias);
+                    float beta = 0.04f + beta_span * sigmoidf(bt[r]);
+                    float err = vt[r] - pred;
+                    float q_acc = 0.0f;
+                    for (uint32_t c = 0; c < hd; c++) {
+                        float u = alpha * row[c] + beta * err * (kt[c] * k_scale) * inv_norm;
+                        if (u > 8.0f) u = 8.0f;
+                        else if (u < -8.0f) u = -8.0f;
+                        row[c] = u;
+                        q_acc += u * qt[c];
+                    }
+                    yt[r] = q_acc * sigmoidf(q_acc);
+                }
+            }
+        }
+        for (size_t t = 0; t < n; t++) {
+            float *ht = out_seq + t * d;
+            bitlinear_matvec(&lay->w_out, Y + t * d, proj);
+            for (uint32_t j = 0; j < d; j++) ht[j] += proj[j];
+            if (dff > 0) {
+                rmsnorm(ht, xn, d);
+                bitlinear_matvec(&lay->w_gate, xn, g_vec);
+                bitlinear_matvec(&lay->w_up, xn, u_vec);
+                for (uint32_t j = 0; j < dff; j++) g_vec[j] = (g_vec[j] * sigmoidf(g_vec[j])) * u_vec[j];
+                bitlinear_matvec(&lay->w_down, g_vec, proj);
+                for (uint32_t j = 0; j < d; j++) ht[j] += proj[j];
+            }
+        }
+    }
+    for (size_t t = 0; t < n; t++) {
+        rmsnorm(out_seq + t * d, out_seq + t * d, d);
+    }
+    free(S); free(Y); free(B); free(A); free(Q); free(V); free(K);
+}
+
 static uint32_t forward_step(const PulseModel *m, float *state, uint32_t tok, float *logits, float *scratch) {
     float *xn = scratch + m->d_model;
     forward_step_hidden(m, state, tok, xn, scratch);
@@ -707,7 +813,7 @@ static uint32_t forward_step(const PulseModel *m, float *state, uint32_t tok, fl
 
 static size_t embed_text_vec(const PulseModel *m, const BtokVocab *btok, int has_btok,
                              const char *text, float *state, size_t state_n,
-                             float *out_vec, float *scratch, int bidir) {
+                             float *out_vec, float *scratch, int bidir, float pool_mean_w) {
     memset(state, 0, state_n * sizeof(float));
     memset(out_vec, 0, m->d_model * sizeof(float));
     size_t plen = strlen(text);
@@ -715,28 +821,56 @@ static size_t embed_text_vec(const PulseModel *m, const BtokVocab *btok, int has
     size_t n = plen;
     if (has_btok) n = encode_btok(btok, text, pids);
     else for (size_t i = 0; i < plen; i++) pids[i] = (uint8_t)text[i];
-    float *hnorm = (float *)malloc(m->d_model * sizeof(float));
-    for (size_t i = 0; i < n; i++) {
-        forward_step_hidden(m, state, pids[i], hnorm, scratch);
-        for (uint32_t j = 0; j < m->d_model; j++) out_vec[j] += hnorm[j];
-    }
-    if (bidir && n > 0) {
-        memset(state, 0, state_n * sizeof(float));
+    if (n == 0) { free(pids); return 0; }
+    float *max_acc = (float *)malloc(m->d_model * sizeof(float));
+    for (uint32_t j = 0; j < m->d_model; j++) max_acc[j] = -1e30f;
+
+    if (m->bi_head) {
+        float *h_seq = (float *)malloc(n * m->d_model * sizeof(float));
+        forward_sequence_bihead(m, pids, n, h_seq, scratch);
         for (size_t i = 0; i < n; i++) {
-            forward_step_hidden(m, state, pids[n - 1 - i], hnorm, scratch);
-            for (uint32_t j = 0; j < m->d_model; j++) out_vec[j] += hnorm[j];
+            const float *hi = h_seq + i * m->d_model;
+            for (uint32_t j = 0; j < m->d_model; j++) {
+                out_vec[j] += hi[j];
+                if (hi[j] > max_acc[j]) max_acc[j] = hi[j];
+            }
         }
+        free(h_seq);
+    } else {
+        float *hnorm = (float *)malloc(m->d_model * sizeof(float));
+        for (size_t i = 0; i < n; i++) {
+            forward_step_hidden(m, state, pids[i], hnorm, scratch);
+            for (uint32_t j = 0; j < m->d_model; j++) {
+                out_vec[j] += hnorm[j];
+                if (hnorm[j] > max_acc[j]) max_acc[j] = hnorm[j];
+            }
+        }
+        if (bidir) {
+            memset(state, 0, state_n * sizeof(float));
+            for (size_t i = 0; i < n; i++) {
+                forward_step_hidden(m, state, pids[n - 1 - i], hnorm, scratch);
+                for (uint32_t j = 0; j < m->d_model; j++) {
+                    out_vec[j] += hnorm[j];
+                    if (hnorm[j] > max_acc[j]) max_acc[j] = hnorm[j];
+                }
+            }
+        }
+        free(hnorm);
     }
-    free(hnorm);
     free(pids);
-    if (n > 0) {
-        float inv_n = 1.0f / (float)(bidir ? (2 * n) : n);
-        float sq = 0.0f;
-        for (uint32_t j = 0; j < m->d_model; j++) { out_vec[j] *= inv_n; sq += out_vec[j] * out_vec[j]; }
-        if (sq > 1e-12f) {
-            float inv_norm = 1.0f / sqrtf(sq);
-            for (uint32_t j = 0; j < m->d_model; j++) out_vec[j] *= inv_norm;
-        }
+    float inv_n = 1.0f / (float)((!m->bi_head && bidir) ? (2 * n) : n);
+    float mw = pool_mean_w < 0.0f ? 0.0f : (pool_mean_w > 1.0f ? 1.0f : pool_mean_w);
+    float xw = 1.0f - mw;
+    float sq = 0.0f;
+    for (uint32_t j = 0; j < m->d_model; j++) {
+        float val = mw * (out_vec[j] * inv_n) + xw * max_acc[j];
+        out_vec[j] = val;
+        sq += val * val;
+    }
+    free(max_acc);
+    if (sq > 1e-12f) {
+        float inv_norm = 1.0f / sqrtf(sq);
+        for (uint32_t j = 0; j < m->d_model; j++) out_vec[j] *= inv_norm;
     }
     return n;
 }
@@ -886,9 +1020,10 @@ static int run_http_server(
         if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
             snprintf(
                 resp, RESP_CAP,
-                "{\"status\":\"ok\",\"engine\":\"pulsenet-edge\",\"arch\":\"Tri-LDS-v5-Hybrid-1.58bit\","
-                "\"version\":\"1.1.0\",\"backend\":\"%s-%dT\",\"vocab_size\":%u,\"d_model\":%u,"
+                "{\"status\":\"ok\",\"engine\":\"pulsenet-edge\",\"arch\":\"Bi-Head-Tri-LDS-v4-Hybrid-1.58bit\","
+                "\"version\":\"1.2.0\",\"bi_head\":%s,\"householder\":%s,\"backend\":\"%s-%dT\",\"vocab_size\":%u,\"d_model\":%u,"
                 "\"n_layers\":%u,\"n_heads\":%u,\"o1_state_bytes\":%zu,\"kv_cache_bytes\":0}",
+                m->bi_head ? "true" : "false", m->householder ? "true" : "false",
                 PULSENET_HAS_NEON ? "NEON" : (PULSENET_HAS_AVX2 ? "AVX2" : "SCALAR"), g_num_threads,
                 m->vocab_size, m->d_model, m->n_layers, m->n_heads, state_n * sizeof(float));
             send_http_json(cli, 200, "OK", resp);
@@ -899,7 +1034,11 @@ static int run_http_server(
             uint32_t req_dim = json_extract_u32(body_ptr, "dimensions", 0);
             uint32_t out_dim = (req_dim > 0 && req_dim < m->d_model) ? req_dim : m->d_model;
             int req_bidir = bidir || (strstr(body_ptr, "\"bidirectional\":true") != NULL) || (strstr(body_ptr, "\"bidirectional\": true") != NULL);
-            size_t ntok = embed_text_vec(m, btok, has_btok, txt, state, state_n, vec, scratch, req_bidir);
+            float pool_w = m->bi_head ? 0.90f : 1.00f;
+            if (strstr(body_ptr, "meanmax90") != NULL) pool_w = 0.90f;
+            else if (strstr(body_ptr, "meanmax75") != NULL) pool_w = 0.75f;
+            else if (strstr(body_ptr, "\"mean\"") != NULL) pool_w = 1.00f;
+            size_t ntok = embed_text_vec(m, btok, has_btok, txt, state, state_n, vec, scratch, req_bidir, pool_w);
             if (out_dim < m->d_model) {
                 float sq = 0.0f;
                 for (uint32_t i = 0; i < out_dim; i++) sq += vec[i] * vec[i];
@@ -949,6 +1088,7 @@ int main(int argc, char **argv) {
     int embed_mode = 0;
     int serve_port = 0;
     int bidir_mode = 0;
+    float pool_mean_w = m.bi_head ? 0.90f : 1.00f;
     const char *compare_txt = NULL;
     int nthreads = 4;
     for (int i = 2; i < argc; i++) {
@@ -963,6 +1103,11 @@ int main(int argc, char **argv) {
             i++;
         } else if (strcmp(argv[i], "--bidir") == 0) {
             bidir_mode = 1;
+        } else if (strcmp(argv[i], "--pool") == 0 && i + 1 < argc) {
+            if (strcmp(argv[i + 1], "meanmax90") == 0) pool_mean_w = 0.90f;
+            else if (strcmp(argv[i + 1], "meanmax75") == 0) pool_mean_w = 0.75f;
+            else if (strcmp(argv[i + 1], "mean") == 0) pool_mean_w = 1.00f;
+            i++;
         } else if (strcmp(argv[i], "--embed") == 0 && i + 1 < argc) {
             embed_mode = 1;
             prompt = argv[i + 1];
@@ -991,11 +1136,11 @@ int main(int argc, char **argv) {
     if (embed_mode) {
         float *ea = (float *)malloc((size_t)m.d_model * sizeof(float));
         double t0 = now_ms();
-        size_t n_a = embed_text_vec(&m, &btok, has_btok, prompt, state, state_n, ea, scratch, bidir_mode);
+        size_t n_a = embed_text_vec(&m, &btok, has_btok, prompt, state, state_n, ea, scratch, bidir_mode, pool_mean_w);
         double ms = now_ms() - t0;
         if (compare_txt) {
             float *eb = (float *)malloc((size_t)m.d_model * sizeof(float));
-            size_t n_b = embed_text_vec(&m, &btok, has_btok, compare_txt, state, state_n, eb, scratch, bidir_mode);
+            size_t n_b = embed_text_vec(&m, &btok, has_btok, compare_txt, state, state_n, eb, scratch, bidir_mode, pool_mean_w);
             float dot = 0.0f;
             for (uint32_t j = 0; j < m.d_model; j++) dot += ea[j] * eb[j];
             printf("PulseNet Edge Embed (d=%u, %zu+%zu toks) | cosine_similarity = %.7f | %.2f ms/embed (%s %dT)\n",
