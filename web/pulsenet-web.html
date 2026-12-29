@@ -171,8 +171,22 @@ async function loadBundle() {
 
 async function embedText(text, mrlDim, wMean) {
   const ids = encodeText(text);
-  const [L, H, HD] = modelCfg.state_shape;
   const D = modelCfg.d_model;
+  const dim = Math.min(mrlDim, D);
+  if (modelCfg.graph_mode === "sequence") {
+    // Single-call Full-Sequence ONNX Scan (native Bi-Head Tri-LDS v4 + built-in 90/10 Mean+Max!)
+    const arr = BigInt64Array.from(ids.length > 0 ? ids.map(t => BigInt(t % modelCfg.vocab_size)) : [0n]);
+    const tokTensor = new ort.Tensor("int64", arr, [arr.length]);
+    const out = await session.run({ token_ids: tokTensor });
+    const full = out.embedding.data;
+    const vec = new Float32Array(dim);
+    let sq = 0;
+    for (let j = 0; j < dim; j++) { vec[j] = full[j]; sq += full[j] * full[j]; }
+    const inv = sq > 1e-12 ? 1 / Math.sqrt(sq) : 0;
+    for (let j = 0; j < dim; j++) vec[j] *= inv;
+    return { vec, tokens: ids.length };
+  }
+  const [L, H, HD] = modelCfg.state_shape;
   let stateData = new Float32Array(L * H * HD * HD);
   let stateTensor = new ort.Tensor("float32", stateData, [L, H, HD, HD]);
   const acc = new Float64Array(D);
@@ -188,7 +202,6 @@ async function embedText(text, mrlDim, wMean) {
     }
     stateTensor = out.state_out;
   }
-  const dim = Math.min(mrlDim, D);
   const vec = new Float32Array(dim);
   const invN = 1 / Math.max(1, ids.length);
   const wMax = 1 - wMean;

@@ -19,7 +19,7 @@ priv fn has_flag(args: [str], flag: str) -> bool {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    print_line("PulseNet v1.6.2 — Bi-Head Tri-LDS v4 + Householder (-eig) + LoRA-TTT + 90/10 Mean+Max + INT8 ONNX (Native Blood)")?
+    print_line("PulseNet v1.7.0 — Bi-Head Tri-LDS v4 + Full-Sequence ONNX Scan + Householder (-eig) + LoRA-TTT + 90/10 Mean+Max (Native Blood)")?
     print_line("")?
     print_line("Usage: pulsenet <command> [options]")?
     print_line("")?
@@ -221,7 +221,7 @@ pub fn main() -> u8 {
                 print_usage()?
             } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
                 let abi = pulsenet.ffi.pulsenet_version_abi()
-                print_line("pulsenet 1.6.2 (abi=${abi}, Bi-Head Tri-LDS v4 + Householder -eig + LoRA-TTT + 90/10 Mean+Max + INT8 ONNX + MRL)")?
+                print_line("pulsenet 1.7.0 (abi=${abi}, Bi-Head Tri-LDS v4 + Full-Sequence ONNX Scan + Householder -eig + LoRA-TTT + 90/10 Mean+Max + MRL)")?
             } else if cmd == "arch-ablation" {
                 let n_steps: u64 = 16
                 let (v3_hits, v4_hits) = pulsenet.model.bench_householder_state_tracking(n_steps)
@@ -579,6 +579,7 @@ pub fn main() -> u8 {
                 let tok_path = ""
                 let bundle_dir = ""
                 let use_int8 = false
+                let seq_mode = false
                 let i: u64 = 1
                 while i < args.len() {
                     if args[i] == "--model" && i + 1 < args.len() {
@@ -596,6 +597,9 @@ pub fn main() -> u8 {
                     } else if args[i] == "--quant" && i + 1 < args.len() {
                         use_int8 = (args[i + 1] == "int8")
                         i += 2
+                    } else if args[i] == "--mode" && i + 1 < args.len() {
+                        seq_mode = (args[i + 1] == "seq" || args[i + 1] == "sequence")
+                        i += 2
                     } else if args[i] == "--int8" {
                         use_int8 = true
                         i += 1
@@ -604,7 +608,7 @@ pub fn main() -> u8 {
                     }
                 }
                 if model_path.is_empty() {
-                    print_line("Usage: pulsenet export-onnx --model F.pnet --out F.onnx [--quant int8|fp32] [--tokenizer T.btok] [--bundle-dir DIR]")?
+                    print_line("Usage: pulsenet export-onnx --model F.pnet --out F.onnx [--quant int8|fp32] [--mode step|seq] [--tokenizer T.btok] [--bundle-dir DIR]")?
                     exit_code = 1
                 } else {
                     let final_onnx = if !bundle_dir.is_empty() { "${bundle_dir}/model.onnx" } else { out_path.clone() }
@@ -622,6 +626,7 @@ pub fn main() -> u8 {
                         tok_btok_path: tok_path
                         tok_json_path: final_tok
                         use_int8
+                        seq_mode
                     }
                     match try pulsenet.onnx.export_pnet_bundle(opts) {
                         .Ok(sz) => {

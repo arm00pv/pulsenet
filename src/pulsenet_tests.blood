@@ -563,6 +563,8 @@ test "verify: property proof that Bi-Head Tri-LDS v4 (.pnet v4) is unit-norm AND
     let hh_qm = pulsenet.model.PulseModel.new(hh_cfg).quantize_ternary()
     let hh_onnx = pulsenet.onnx.export_pnet_to_onnx_bytes_with_quant(hh_qm, true)
     assert hh_onnx.len() > 2048
-    let bi_cfg_json = pulsenet.onnx.build_onnx_config_json(restored, pulsenet.onnx.OnnxConfigMeta { use_int8: true, has_tokenizer: true })
-    assert bi_cfg_json.contains("pulsenet-trilds-v4-bihead") && bi_cfg_json.contains("\"bi_head\": true") && bi_cfg_json.contains("meanmax90")
+    let bi_seq_onnx = pulsenet.onnx.export_pnet_sequence_onnx_bytes(restored, true, 0.90f32)
+    assert bi_seq_onnx.len() > 3072
+    let bi_cfg_json = pulsenet.onnx.build_onnx_config_json(restored, pulsenet.onnx.OnnxConfigMeta { use_int8: true, has_tokenizer: true, seq_mode: true })
+    assert bi_cfg_json.contains("pulsenet-trilds-v4-bihead") && bi_cfg_json.contains("\"graph_mode\": \"sequence\"") && bi_cfg_json.contains("\"bi_head\": true") && bi_cfg_json.contains("meanmax90")
 }
