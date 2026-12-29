@@ -43,7 +43,8 @@ test "model: Multi-Head STE QAT + AdamW converges WITH deployed 1.58-bit ternary
 test "server: Neural Lab HTTP endpoints (/health, /stats, /v1/train, /v1/generate, /v1/draft, /ui)" {
     let cfg = pulsenet.model.PulseConfig { vocab_size: 128, d_model: 16, n_layers: 1, n_heads: 4, seed: 11 }
     let srv = pulsenet.server.PulseServer.new(cfg)
-    assert pulsenet.server.handle_request(mut srv, "GET", "/health", "").body.contains("Tri-LDS-v5-LoRA-TTT-1.58bit")
+    let hbody = pulsenet.server.handle_request(mut srv, "GET", "/health", "").body
+    assert hbody.contains("Bi-Head-Tri-LDS-v4-LoRA-TTT-1.58bit") && hbody.contains("\"bi_head\":false")
     assert pulsenet.server.handle_request(mut srv, "POST", "/v1/codec/bench", "").body.contains("\"rgb_compression\":\"192x\"")
     assert pulsenet.server.handle_request(mut srv, "GET", "/v1/state/info", "").body.contains("\"format\":\"PSTATE01\"")
     assert pulsenet.server.handle_request(mut srv, "POST", "/v1/state/reset", "").body.contains("\"reset\":true")
