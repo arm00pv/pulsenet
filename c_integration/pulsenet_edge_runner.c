@@ -83,6 +83,7 @@ typedef struct {
     uint32_t vocab_size, d_model, n_layers, n_heads, d_ff, seed;
     int householder;
     int bi_head;
+    int conv1d_io;
     float *embed;
     TernaryLayer *layers;
     Int8Matrix lm_head;
@@ -590,6 +591,7 @@ static int load_pnet(const char *path, PulseModel *m) {
     uint32_t flags = (ver == 4) ? rd_u32(buf, &pos) : 0;
     m->householder = ((flags & 1u) != 0u) ? 1 : 0;
     m->bi_head = ((flags & 2u) != 0u) ? 1 : 0;
+    m->conv1d_io = ((flags & 4u) != 0u) ? 1 : 0;
 
     size_t emb_n = (size_t)m->vocab_size * m->d_model;
     m->embed = (float *)malloc(emb_n * sizeof(float));
@@ -704,7 +706,21 @@ static void forward_step_hidden(const PulseModel *m, float *state, uint32_t tok,
     rmsnorm(h, out_hnorm, d);
 }
 
-/* Full-sequence Split-Head Untied Bidirectional `Bi-Head Tri-LDS v4` (`h < H/2` Fwd, `h >= H/2` Bwd) */
+static void apply_conv1d_io_inplace(float *seq, size_t n, uint32_t d) {
+    float *tmp = (float *)malloc(n * d * sizeof(float));
+    for (size_t t = 0; t < n; t++) {
+        for (uint32_t j = 0; j < d; j++) {
+            float c = 0.50f * seq[t * d + j];
+            if (t > 0) c += 0.25f * seq[(t - 1) * d + j];
+            if (t + 1 < n) c += 0.25f * seq[(t + 1) * d + j];
+            tmp[t * d + j] = c;
+        }
+    }
+    memcpy(seq, tmp, n * d * sizeof(float));
+    free(tmp);
+}
+
+/* Full-sequence Split-Head Untied Bidirectional `Bi-Head Tri-LDS v4` (+ optional `Conv1D_IO`) */
 static void forward_sequence_bihead(const PulseModel *m, const uint32_t *pids, size_t n,
                                     float *out_seq, float *scratch) {
     uint32_t d = m->d_model, H = m->n_heads, hd = d / H, dff = m->d_ff;
@@ -729,6 +745,7 @@ static void forward_sequence_bihead(const PulseModel *m, const uint32_t *pids, s
     for (size_t t = 0; t < n; t++) {
         memcpy(out_seq + t * d, m->embed + (size_t)(pids[t] % m->vocab_size) * d, d * sizeof(float));
     }
+    if (m->conv1d_io) apply_conv1d_io_inplace(out_seq, n, d);
     for (uint32_t l = 0; l < m->n_layers; l++) {
         const TernaryLayer *lay = &m->layers[l];
         for (size_t t = 0; t < n; t++) {
@@ -741,7 +758,7 @@ static void forward_sequence_bihead(const PulseModel *m, const uint32_t *pids, s
         }
         memset(S, 0, (size_t)H * hd * hd * sizeof(float));
         for (uint32_t hi = 0; hi < H; hi++) {
-            int is_bwd = (hi >= h_half);
+            int is_bwd = m->bi_head && (hi >= h_half);
             float *Sh = S + (size_t)hi * hd * hd;
             uint32_t off = hi * hd;
             float h_bias = 1.8f - (float)hi * 0.45f;
@@ -792,6 +809,7 @@ static void forward_sequence_bihead(const PulseModel *m, const uint32_t *pids, s
             }
         }
     }
+    if (m->conv1d_io) apply_conv1d_io_inplace(out_seq, n, d);
     for (size_t t = 0; t < n; t++) {
         rmsnorm(out_seq + t * d, out_seq + t * d, d);
     }
@@ -825,7 +843,7 @@ static size_t embed_text_vec(const PulseModel *m, const BtokVocab *btok, int has
     float *max_acc = (float *)malloc(m->d_model * sizeof(float));
     for (uint32_t j = 0; j < m->d_model; j++) max_acc[j] = -1e30f;
 
-    if (m->bi_head) {
+    if (m->bi_head || m->conv1d_io) {
         float *h_seq = (float *)malloc(n * m->d_model * sizeof(float));
         forward_sequence_bihead(m, pids, n, h_seq, scratch);
         for (size_t i = 0; i < n; i++) {

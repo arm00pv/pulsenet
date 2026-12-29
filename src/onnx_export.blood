@@ -509,6 +509,23 @@ pub fn export_pnet_to_onnx_bytes_with_quant(qm: pulsenet.model.TernaryPulseModel
     model
 }
 
+/// Emit exact ONNX Opset 17 depthwise fixed `Conv1D` (`0.25*X[t-1] + 0.50*X[t] + 0.25*X[t+1]`) over `[T, D]`.
+priv fn emit_conv1d_io(mut graph: std.bytes.Bytes, prefix: str, in_name: str, out_name: str, d: i64) {
+    push_field_bytes(mut graph, 1, make_node("Reshape", "${prefix}_r3", [in_name.clone(), "sh_1_t_d"], ["${prefix}_3d"], []))
+    push_field_bytes(mut graph, 1, make_node("Transpose", "${prefix}_tr1", ["${prefix}_3d"], ["${prefix}_nct"], [
+        make_attr_ints("perm", [0i64, 2i64, 1i64])
+    ]))
+    push_field_bytes(mut graph, 1, make_node("Conv", "${prefix}_conv", ["${prefix}_nct", "c_conv1d_w"], ["${prefix}_cnct"], [
+        make_attr_int("group", d),
+        make_attr_ints("kernel_shape", [3i64]),
+        make_attr_ints("pads", [1i64, 1i64])
+    ]))
+    push_field_bytes(mut graph, 1, make_node("Transpose", "${prefix}_tr2", ["${prefix}_cnct"], ["${prefix}_ntc"], [
+        make_attr_ints("perm", [0i64, 2i64, 1i64])
+    ]))
+    push_field_bytes(mut graph, 1, make_node("Reshape", "${prefix}_r2", ["${prefix}_ntc", "sh_t_d"], [out_name.clone()], []))
+}
+
 /// Self-contained ONNX Opset 17 `Scan` body subgraph for one Multi-Head Liquid-Delta step over `h_scan` heads.
 priv fn build_scan_body_graph(gname: str, h_scan: i64, hd: i64, inv_norm: f32) -> std.bytes.Bytes {
     let sg = std.bytes.Bytes.with_capacity(2048)
@@ -596,6 +613,16 @@ pub fn export_pnet_sequence_onnx_bytes(
         push_field_bytes(mut graph, 5, make_tensor_f32("c_hd", [1i64], [hd.to_f32()]))
         push_field_bytes(mut graph, 5, make_tensor_f32("c_keps", [1i64], [1e-6f32]))
     }
+    if cfg.conv1d_io {
+        push_field_bytes(mut graph, 5, make_tensor_i64("sh_1_t_d", [3i64], [1i64, -1i64, d]))
+        let cw: Vec<f32> = Vec.with_capacity(cfg.d_model * 3)
+        for _ in 0..cfg.d_model {
+            cw.push(0.25f32)
+            cw.push(0.50f32)
+            cw.push(0.25f32)
+        }
+        push_field_bytes(mut graph, 5, make_tensor_f32("c_conv1d_w", [d, 1i64, 3i64], cw))
+    }
     push_field_bytes(mut graph, 5, make_tensor_i64("sh_t_h_hd_1", [4i64], [-1i64, h, hd, 1i64]))
     push_field_bytes(mut graph, 5, make_tensor_i64("sh_t_d", [2i64], [-1i64, d]))
 
@@ -618,13 +645,16 @@ pub fn export_pnet_sequence_onnx_bytes(
         push_field_bytes(mut graph, 5, make_tensor_f32("c_s0_bwd", [h_bwd, hd, hd], s0_bwd_vec))
     }
 
-    // --- Token Embedding Gather: [T] -> [T, D] ---
+    // --- Token Embedding Gather: [T] -> [T, D] (+ optional Input Conv1D) ---
     emit_embed_lookup(mut graph, qm.embed, cfg.vocab_size, cfg.d_model, use_int8, "token_ids")
+    if cfg.conv1d_io {
+        emit_conv1d_io(mut graph, "in_c1d", "x_0", "x_0_c1d", d)
+    }
 
     for l in 0..n_l {
         let lay = qm.layers[l]
         let p = "l${l}"
-        let x_in = "x_${l}"
+        let x_in = if l == 0 && cfg.conv1d_io { "x_0_c1d" } else { "x_${l}" }
         let x_out = "x_${l + 1}"
 
         emit_ternary_weight(mut graph, "${p}_wk", lay.w_k, use_int8)
@@ -760,8 +790,13 @@ pub fn export_pnet_sequence_onnx_bytes(
         }
     }
 
-    // 5. Final RMSNorm -> Built-in 90/10 Mean+Max Pooling -> L2 Normalization -> `embedding [1, D]`!
-    emit_rmsnorm(mut graph, "final_norm", "x_${n_l}", "h_final")
+    // 5. Optional Output Conv1D -> Final RMSNorm -> Built-in 90/10 Mean+Max Pooling -> L2 Normalization -> `embedding [1, D]`!
+    if cfg.conv1d_io {
+        emit_conv1d_io(mut graph, "out_c1d", "x_${n_l}", "x_final_c1d", d)
+        emit_rmsnorm(mut graph, "final_norm", "x_final_c1d", "h_final")
+    } else {
+        emit_rmsnorm(mut graph, "final_norm", "x_${n_l}", "h_final")
+    }
     push_field_bytes(mut graph, 1, make_node("ReduceMean", "pool_mean", ["h_final"], ["h_mean"], [
         make_attr_ints("axes", [0i64]),
         make_attr_int("keepdims", 1i64)
@@ -846,6 +881,8 @@ pub fn build_onnx_config_json(qm: pulsenet.model.TernaryPulseModel, meta: OnnxCo
     if cfg.householder { out.push_str("true") } else { out.push_str("false") }
     out.push_str(",\n  \"bi_head\": ")
     if cfg.bi_head { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\n  \"conv1d_io\": ")
+    if cfg.conv1d_io { out.push_str("true") } else { out.push_str("false") }
     out.push_str(",\n  \"vocab_size\": ")
     out.push_u64(cfg.vocab_size)
     out.push_str(",\n  \"d_model\": ")
@@ -929,7 +966,7 @@ pub fn export_pnet_bundle(opts: OnnxExportOptions) -> (u64, u64, u64)
     fails { pulsenet.model.PnetError }
 {
     let qm = pulsenet.model.load_pnet_file(opts.pnet_path)?
-    let use_seq = opts.seq_mode || qm.cfg.bi_head
+    let use_seq = opts.seq_mode || qm.cfg.bi_head || qm.cfg.conv1d_io
     let onnx_blob = if use_seq {
         export_pnet_sequence_onnx_bytes(qm, opts.use_int8, 0.90f32)
     } else if opts.use_int8 {

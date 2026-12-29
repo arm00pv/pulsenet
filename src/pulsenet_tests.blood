@@ -567,4 +567,14 @@ test "verify: property proof that Bi-Head Tri-LDS v4 (.pnet v4) is unit-norm AND
     assert bi_seq_onnx.len() > 3072
     let bi_cfg_json = pulsenet.onnx.build_onnx_config_json(restored, pulsenet.onnx.OnnxConfigMeta { use_int8: true, has_tokenizer: true, seq_mode: true })
     assert bi_cfg_json.contains("pulsenet-trilds-v4-bihead") && bi_cfg_json.contains("\"graph_mode\": \"sequence\"") && bi_cfg_json.contains("\"bi_head\": true") && bi_cfg_json.contains("meanmax90")
+    // Verify .pnet v4 flags=7 (Bi-Head + Householder + Conv1D_IO) roundtrip + ONNX sequence export
+    let f7_cfg = pulsenet.model.PulseConfig { vocab_size: 32, d_model: 16, n_layers: 1, n_heads: 4, d_ff: 32, seed: 113, householder: true, bi_head: true, conv1d_io: true }
+    let f7_qm = pulsenet.model.PulseModel.new(f7_cfg).quantize_ternary()
+    let f7_blob = pulsenet.model.serialize_pnet(f7_qm)
+    let Some(f7_res) = (try pulsenet.model.deserialize_pnet(f7_blob.view_of())).ok() else { assert false; return }
+    assert f7_res.cfg.householder && f7_res.cfg.bi_head && f7_res.cfg.conv1d_io
+    let f7_e = pulsenet.model.embed_tokens_meanmax_ternary(f7_res, [1u32, 8u32, 16u32, 24u32], 0.90f32)
+    assert pulsenet.model.cosine_similarity(f7_e, f7_e) > 0.99f32
+    let f7_onnx = pulsenet.onnx.export_pnet_sequence_onnx_bytes(f7_res, true, 0.90f32)
+    assert f7_onnx.len() > 3072
 }

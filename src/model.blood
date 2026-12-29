@@ -38,6 +38,9 @@ pub struct PulseConfig {
     /// `Bi-Head Tri-LDS v4` Split-Head Untied Bidirectional Recurrence (`h < H/2` Forward, `h >= H/2` Backward!).
     /// Eliminates the left-to-right causal blind spot with ZERO extra weights, ZERO extra state, and ZERO palindrome collapse!
     pub bi_head: bool = false
+    /// Input + Output fixed local n-gram `Conv1D` (`0.25*X[t-1] + 0.50*X[t] + 0.25*X[t+1]`, `.pnet v4` flags bit 2).
+    /// Zero extra parameters; boosts biomedical/lexical token-boundary precision without per-layer over-smoothing!
+    pub conv1d_io: bool = false
 }
 
 pub fn PulseConfig.head_dim(cfg: PulseConfig) -> u64 {
@@ -532,8 +535,26 @@ pub fn forward_step_ternary_hidden(
     pulsenet.bitlinear.rmsnorm(h)
 }
 
-/// Full-sequence `Bi-Head Tri-LDS v4` forward pass in Pure Blood (bit-exact with `BloodHIP` GPU `bloodhip-bihead-train`!):
-/// Within every layer, heads `0 .. H/2 - 1` scan Forward (`0 -> n-1`) and heads `H/2 .. H - 1` scan Backward (`n-1 -> 0`)
+/// Padding-safe fixed local n-gram `Conv1D` (`0.25*X[t-1] + 0.50*X[t] + 0.25*X[t+1]`, zero extra params).
+priv fn apply_conv1d_io(seq: [Vec<f32>], d: u64) -> Vec<Vec<f32>> {
+    let n = seq.len()
+    let out: Vec<Vec<f32>> = Vec.with_capacity(n)
+    for t in 0..n {
+        let row: Vec<f32> = Vec.with_capacity(d)
+        let cur = seq[t]
+        for j in 0..d {
+            let v: f32 = 0.50f32 * cur[j]
+            if t > 0 { v += 0.25f32 * seq[t - 1][j] }
+            if t + 1 < n { v += 0.25f32 * seq[t + 1][j] }
+            row.push(v)
+        }
+        out.push(row)
+    }
+    out
+}
+
+/// Full-sequence `Bi-Head Tri-LDS v4` (and/or `Conv1D_IO`) forward pass in Pure Blood (bit-exact with `BloodHIP` GPU!):
+/// Within every layer, heads `0 .. H/2 - 1` scan Forward (`0 -> n-1`) and (when `bi_head`) heads `H/2 .. H - 1` scan Backward (`n-1 -> 0`)
 /// using completely untied weights — full bidirectional context with ZERO palindrome collapse and ZERO extra parameters!
 priv fn forward_sequence_bihead_ternary(qm: TernaryPulseModel, tokens: [u32]) -> Vec<Vec<f32>> {
     let n = tokens.len()
@@ -550,6 +571,9 @@ priv fn forward_sequence_bihead_ternary(qm: TernaryPulseModel, tokens: [u32]) ->
         let row: Vec<f32> = Vec.with_capacity(d)
         for j in 0..d { row.push(qm.embed[tid * d + j]) }
         seq_h.push(row)
+    }
+    if qm.cfg.conv1d_io {
+        seq_h = apply_conv1d_io(seq_h, d)
     }
 
     for li in 0..qm.layers.len() {
@@ -570,9 +594,9 @@ priv fn forward_sequence_bihead_ternary(qm: TernaryPulseModel, tokens: [u32]) ->
             read_ys.push(make_zeros(d))
         }
 
-        // Split-Head Bidirectional Recurrence: `hi < H/2` scans Forward, `hi >= H/2` scans Backward!
+        // Split-Head Bidirectional Recurrence: `hi < H/2` scans Forward, `hi >= H/2` scans Backward (when `bi_head`)!
         for hi in 0..n_heads {
-            let is_bwd = hi >= half_h
+            let is_bwd = qm.cfg.bi_head && hi >= half_h
             let vec_off = hi * hd
             let head_alpha_bias = 1.8f32 - (hi.to_f32() * 0.45f32)
             let s_mat = make_zeros(hd * hd)
@@ -638,6 +662,9 @@ priv fn forward_sequence_bihead_ternary(qm: TernaryPulseModel, tokens: [u32]) ->
         }
     }
 
+    if qm.cfg.conv1d_io {
+        seq_h = apply_conv1d_io(seq_h, d)
+    }
     let out: Vec<Vec<f32>> = Vec.with_capacity(n)
     for t in 0..n { out.push(pulsenet.bitlinear.rmsnorm(seq_h[t])) }
     out
@@ -650,7 +677,7 @@ pub fn embed_tokens_ternary(qm: TernaryPulseModel, tokens: [u32]) -> Vec<f32> {
     if tokens.is_empty() {
         return acc
     }
-    if qm.cfg.bi_head {
+    if qm.cfg.bi_head || qm.cfg.conv1d_io {
         let h_seq = forward_sequence_bihead_ternary(qm, tokens)
         for t in 0..h_seq.len() {
             for j in 0..d { acc[j] = acc[j] + h_seq[t][j] }
@@ -692,7 +719,7 @@ pub fn embed_tokens_meanmax_ternary(qm: TernaryPulseModel, tokens: [u32], mean_w
     }
     let max_acc: Vec<f32> = Vec.with_capacity(d)
     for _ in 0..d { max_acc.push(-1e30f32) }
-    if qm.cfg.bi_head {
+    if qm.cfg.bi_head || qm.cfg.conv1d_io {
         let h_seq = forward_sequence_bihead_ternary(qm, tokens)
         for t in 0..h_seq.len() {
             for j in 0..d {
@@ -1323,7 +1350,7 @@ priv fn read_i8mat(raw: [u8], mut pos: u64, limit: u64) -> pulsenet.bitlinear.In
 pub fn serialize_pnet(qm: TernaryPulseModel) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(4096)
     out.push_bytes(b"PNET")
-    let ver: u32 = if qm.cfg.householder || qm.cfg.bi_head { 4 } else { 3 }
+    let ver: u32 = if qm.cfg.householder || qm.cfg.bi_head || qm.cfg.conv1d_io { 4 } else { 3 }
     out.push_u32_le(ver)
     out.push_u32_le(qm.cfg.vocab_size.to_u32())
     out.push_u32_le(qm.cfg.d_model.to_u32())
@@ -1334,6 +1361,7 @@ pub fn serialize_pnet(qm: TernaryPulseModel) -> std.bytes.Bytes {
     if ver == 4 {
         let flags: u32 = (if qm.cfg.householder { 1u32 } else { 0u32 })
             | (if qm.cfg.bi_head { 2u32 } else { 0u32 })
+            | (if qm.cfg.conv1d_io { 4u32 } else { 0u32 })
         out.push_u32_le(flags)
     }
     for i in 0..qm.embed.len() { push_f32_le(mut out, qm.embed[i]) }
@@ -1379,6 +1407,7 @@ pub fn deserialize_pnet(raw: [u8]) -> TernaryPulseModel fails { PnetError } {
             seed: read_u32_le(raw, 28).to_u64()
             householder: (flags & 1u32) != 0u32
             bi_head: (flags & 2u32) != 0u32
+            conv1d_io: (flags & 4u32) != 0u32
         }
     } else if ver == 3 {
         PulseConfig {

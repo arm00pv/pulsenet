@@ -337,6 +337,7 @@ pub fn main() -> u8 {
                     let out_path = "model.pnet"
                     let use_hh = false
                     let use_bh = false
+                    let use_c1d = false
                     let i: u64 = 2
                     while i < args.len() {
                         if args[i] == "--epochs" && i + 1 < args.len() {
@@ -354,6 +355,9 @@ pub fn main() -> u8 {
                         } else if args[i] == "--bi-head" {
                             use_bh = true
                             i += 1
+                        } else if args[i] == "--conv1d-io" {
+                            use_c1d = true
+                            i += 1
                         } else {
                             i += 1
                         }
@@ -361,13 +365,13 @@ pub fn main() -> u8 {
                     let txt_opt: Option<str> = (try std.sys.Fs.read_text(in_path)).ok()
                     match txt_opt {
                         .Some(txt) => {
-                            let cfg = pulsenet.model.PulseConfig { vocab_size: 128, d_model: 32, n_layers: 2, n_heads, seed: 42, householder: use_hh, bi_head: use_bh }
+                            let cfg = pulsenet.model.PulseConfig { vocab_size: 128, d_model: 32, n_layers: 2, n_heads, seed: 42, householder: use_hh, bi_head: use_bh, conv1d_io: use_c1d }
                             let m = pulsenet.model.PulseModel.new(cfg)
                             let ids = pulsenet.model.bytes_to_ids(txt)
                             let rep = pulsenet.model.train_epochs(mut m, ids, epochs, 0.08f32)
                             let qm = m.quantize_ternary()
                             let saved = pulsenet.model.save_pnet_file(qm, out_path)?
-                            let ver_s = if use_hh || use_bh { ".pnet v4" } else { ".pnet v3" }
+                            let ver_s = if use_hh || use_bh || use_c1d { ".pnet v4" } else { ".pnet v3" }
                             print_line("PulseNet Trained -> ${out_path} (${saved} B 1.58-bit ${ver_s} | STE ppl ${rep.initial_ppl} -> ${rep.final_ppl} | 1.58-bit ppl=${rep.ternary_ppl})")?
                         }
                         .None => {
