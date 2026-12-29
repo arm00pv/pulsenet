@@ -321,10 +321,18 @@ pub fn export_pnet_to_onnx_bytes_with_quant(qm: pulsenet.model.TernaryPulseModel
     let h = cfg.n_heads.to_i64()
     let hd = cfg.head_dim().to_i64()
     let d_ff = cfg.d_ff.to_i64()
-    let inv_norm: f32 = 1.0f32 / ((hd + 1i64).to_f32())
+    let inv_norm: f32 = if cfg.householder { 1.0f32 } else { 1.0f32 / ((hd + 1i64).to_f32()) }
+    let beta_span: f32 = if cfg.householder { 1.92f32 } else { 0.46f32 }
 
     let graph = std.bytes.Bytes.with_capacity(4096)
-    push_field_str(mut graph, 2, "PulseNet_TriLDS_v3_Step")
+    let gname = if cfg.bi_head {
+        "PulseNet_BiHead_TriLDS_v4_Step"
+    } else if cfg.householder {
+        "PulseNet_TriLDS_v4_Householder_Step"
+    } else {
+        "PulseNet_TriLDS_v3_Step"
+    }
+    push_field_str(mut graph, 2, gname)
 
     // --- Graph Inputs & Outputs ---
     push_field_bytes(mut graph, 11, make_value_info("token_id", 7, [1i64]))
@@ -340,8 +348,12 @@ pub fn export_pnet_to_onnx_bytes_with_quant(qm: pulsenet.model.TernaryPulseModel
     push_field_bytes(mut graph, 5, make_tensor_f32("c_02", [1i64], [0.2f32]))
     push_field_bytes(mut graph, 5, make_tensor_f32("c_078", [1i64], [0.78f32]))
     push_field_bytes(mut graph, 5, make_tensor_f32("c_004", [1i64], [0.04f32]))
-    push_field_bytes(mut graph, 5, make_tensor_f32("c_046", [1i64], [0.46f32]))
+    push_field_bytes(mut graph, 5, make_tensor_f32("c_bspan", [1i64], [beta_span]))
     push_field_bytes(mut graph, 5, make_tensor_f32("c_inv_norm", [1i64], [inv_norm]))
+    if cfg.householder {
+        push_field_bytes(mut graph, 5, make_tensor_f32("c_hd", [1i64], [hd.to_f32()]))
+        push_field_bytes(mut graph, 5, make_tensor_f32("c_keps", [1i64], [1e-6f32]))
+    }
     push_field_bytes(mut graph, 5, make_tensor_f32("c_neg8", [], [-8.0f32]))
     push_field_bytes(mut graph, 5, make_tensor_f32("c_pos8", [], [8.0f32]))
     push_field_bytes(mut graph, 5, make_tensor_i64("sh_h_hd_1", [3i64], [h, hd, 1i64]))
@@ -382,8 +394,23 @@ pub fn export_pnet_to_onnx_bytes_with_quant(qm: pulsenet.model.TernaryPulseModel
         emit_rmsnorm(mut graph, "${p}_n1", x_in, "${p}_xn")
         push_field_bytes(mut graph, 1, make_node("MatMul", "${p}_mm_k", ["${p}_xn", "${p}_wk"], ["${p}_kp"], []))
         emit_rmsnorm(mut graph, "${p}_nk", "${p}_kp", "${p}_kn")
-        push_field_bytes(mut graph, 1, make_node("Reshape", "${p}_rk_col", ["${p}_kn", "sh_h_hd_1"], ["${p}_k_col"], []))
-        push_field_bytes(mut graph, 1, make_node("Reshape", "${p}_rk_row", ["${p}_kn", "sh_h_1_hd"], ["${p}_k_row"], []))
+        if cfg.householder {
+            // Exact per-head unit-L2 normalization `k_hat = k / sqrt(sum(k^2) + 1e-6)` for Householder Delta Rule
+            push_field_bytes(mut graph, 1, make_node("Reshape", "${p}_rk_raw", ["${p}_kn", "sh_h_hd_1"], ["${p}_k_raw"], []))
+            push_field_bytes(mut graph, 1, make_node("Mul", "${p}_ksq", ["${p}_k_raw", "${p}_k_raw"], ["${p}_k_sq"], []))
+            push_field_bytes(mut graph, 1, make_node("ReduceMean", "${p}_krm", ["${p}_k_sq"], ["${p}_k_rm"], [
+                make_attr_ints("axes", [1i64]),
+                make_attr_int("keepdims", 1i64)
+            ]))
+            push_field_bytes(mut graph, 1, make_node("Mul", "${p}_ksum", ["${p}_k_rm", "c_hd"], ["${p}_k_sum"], []))
+            push_field_bytes(mut graph, 1, make_node("Add", "${p}_keps", ["${p}_k_sum", "c_keps"], ["${p}_k_se"], []))
+            push_field_bytes(mut graph, 1, make_node("Sqrt", "${p}_knrm", ["${p}_k_se"], ["${p}_k_nrm"], []))
+            push_field_bytes(mut graph, 1, make_node("Div", "${p}_khat", ["${p}_k_raw", "${p}_k_nrm"], ["${p}_k_col"], []))
+            push_field_bytes(mut graph, 1, make_node("Reshape", "${p}_rk_row", ["${p}_k_col", "sh_h_1_hd"], ["${p}_k_row"], []))
+        } else {
+            push_field_bytes(mut graph, 1, make_node("Reshape", "${p}_rk_col", ["${p}_kn", "sh_h_hd_1"], ["${p}_k_col"], []))
+            push_field_bytes(mut graph, 1, make_node("Reshape", "${p}_rk_row", ["${p}_kn", "sh_h_1_hd"], ["${p}_k_row"], []))
+        }
 
         push_field_bytes(mut graph, 1, make_node("MatMul", "${p}_mm_v", ["${p}_xn", "${p}_wv"], ["${p}_vp"], []))
         push_field_bytes(mut graph, 1, make_node("Reshape", "${p}_rv", ["${p}_vp", "sh_h_hd_1"], ["${p}_v"], []))
@@ -400,11 +427,11 @@ pub fn export_pnet_to_onnx_bytes_with_quant(qm: pulsenet.model.TernaryPulseModel
         push_field_bytes(mut graph, 1, make_node("Mul", "${p}_am", ["${p}_asig", "c_078"], ["${p}_asc"], []))
         push_field_bytes(mut graph, 1, make_node("Add", "${p}_aa", ["${p}_asc", "c_02"], ["${p}_alpha"], []))
 
-        // Beta gate: 0.04 + 0.46 * sigmoid(w_beta(xn))
+        // Beta gate: 0.04 + beta_span * sigmoid(w_beta(xn))  (v3: 0.46, v4 Householder: 1.92)
         push_field_bytes(mut graph, 1, make_node("MatMul", "${p}_mm_b", ["${p}_xn", "${p}_wb"], ["${p}_bp"], []))
         push_field_bytes(mut graph, 1, make_node("Reshape", "${p}_rb", ["${p}_bp", "sh_h_hd_1"], ["${p}_br"], []))
         push_field_bytes(mut graph, 1, make_node("Sigmoid", "${p}_sb", ["${p}_br"], ["${p}_bsig"], []))
-        push_field_bytes(mut graph, 1, make_node("Mul", "${p}_bm", ["${p}_bsig", "c_046"], ["${p}_bsc"], []))
+        push_field_bytes(mut graph, 1, make_node("Mul", "${p}_bm", ["${p}_bsig", "c_bspan"], ["${p}_bsc"], []))
         push_field_bytes(mut graph, 1, make_node("Add", "${p}_ba", ["${p}_bsc", "c_004"], ["${p}_beta"], []))
 
         // 2. Exact Multi-Head Gated Liquid-Delta Fast-Weight State Update
@@ -463,7 +490,7 @@ pub fn export_pnet_to_onnx_bytes_with_quant(qm: pulsenet.model.TernaryPulseModel
     let model = std.bytes.Bytes.with_capacity(128 + graph.len())
     push_field_varint(mut model, 1, 8) // ir_version = 8
     push_field_str(mut model, 2, "PulseNet-Blood")
-    push_field_str(mut model, 3, "1.5.0")
+    push_field_str(mut model, 3, "1.6.2")
     push_field_bytes(mut model, 7, graph)
     push_field_bytes(mut model, 8, opset)
     model
@@ -497,10 +524,23 @@ pub fn build_onnx_config_json(qm: pulsenet.model.TernaryPulseModel, meta: OnnxCo
     let cfg = qm.cfg
     let hd = cfg.head_dim()
     let qstr = if meta.use_int8 { "int8-lossless-ternary" } else { "fp32" }
-    let out = std.bytes.Bytes.with_capacity(512)
-    out.push_str("{\n  \"model_type\": \"pulsenet-trilds-v3\",\n  \"exporter\": \"PulseNet-Blood 1.5.0\",\n  \"opset_version\": 17,\n  \"quantization\": \"")
+    let mtype = if cfg.bi_head {
+        "pulsenet-trilds-v4-bihead"
+    } else if cfg.householder {
+        "pulsenet-trilds-v4-householder"
+    } else {
+        "pulsenet-trilds-v3"
+    }
+    let out = std.bytes.Bytes.with_capacity(640)
+    out.push_str("{\n  \"model_type\": \"")
+    out.push_str(mtype)
+    out.push_str("\",\n  \"exporter\": \"PulseNet-Blood 1.6.2\",\n  \"opset_version\": 17,\n  \"quantization\": \"")
     out.push_str(qstr)
-    out.push_str("\",\n  \"vocab_size\": ")
+    out.push_str("\",\n  \"householder\": ")
+    if cfg.householder { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\n  \"bi_head\": ")
+    if cfg.bi_head { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\n  \"vocab_size\": ")
     out.push_u64(cfg.vocab_size)
     out.push_str(",\n  \"d_model\": ")
     out.push_u64(cfg.d_model)
@@ -520,7 +560,7 @@ pub fn build_onnx_config_json(qm: pulsenet.model.TernaryPulseModel, meta: OnnxCo
     out.push_u64(hd)
     out.push_str(", ")
     out.push_u64(hd)
-    out.push_str("],\n  \"kv_cache_bytes\": 0,\n  \"pooling\": \"mean-l2norm\",\n  \"mrl_dimensions\": [128, 256, 384, 512, 768],\n  \"has_tokenizer_json\": ")
+    out.push_str("],\n  \"kv_cache_bytes\": 0,\n  \"pooling\": \"meanmax90\",\n  \"mrl_dimensions\": [128, 256, 384, 512, 768],\n  \"has_tokenizer_json\": ")
     if meta.has_tokenizer { out.push_str("true") } else { out.push_str("false") }
     out.push_str(",\n  \"inputs\": {\"token_id\": \"INT64[1]\", \"state_in\": \"FLOAT[n_layers,n_heads,head_dim,head_dim]\"},\n  \"outputs\": {\"hidden_norm\": \"FLOAT[1,d_model]\", \"state_out\": \"FLOAT[n_layers,n_heads,head_dim,head_dim]\"}\n}\n")
     out.to_str() ?? "{}"
