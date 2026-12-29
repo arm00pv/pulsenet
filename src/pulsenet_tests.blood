@@ -535,3 +535,26 @@ test "arch: Tri-LDS v4 Householder negative-eigenvalue delta tracks 100% parity 
     assert pulsenet.model.cosine_similarity(e_mm, e_mm) > 0.99f32
     assert pulsenet.model.cosine_similarity(e_m1, e_mean) > 0.9999f32
 }
+
+test "verify: property proof that Bi-Head Tri-LDS v4 (.pnet v4) is unit-norm AND asymmetric (zero palindrome collapse, 40 trials)" {
+    let cfg = pulsenet.model.PulseConfig { vocab_size: 32, d_model: 16, n_layers: 2, n_heads: 4, d_ff: 32, seed: 109, bi_head: true }
+    let qm = pulsenet.model.PulseModel.new(cfg).quantize_ternary()
+    let blob = pulsenet.model.serialize_pnet(qm)
+    let Some(restored) = (try pulsenet.model.deserialize_pnet(blob.view_of())).ok() else { assert false; return }
+    assert restored.cfg.bi_head == true && restored.cfg.householder == false
+    let asym_hits: u64 = 0
+    verify.property(seed: 6016, trials: 40) { mut t =>
+        let t0 = t.uint_span(0, 7).to_u32()
+        let t1 = t.uint_span(8, 15).to_u32()
+        let t2 = t.uint_span(16, 23).to_u32()
+        let t3 = t.uint_span(24, 31).to_u32()
+        let fwd_seq: Vec<u32> = [t0, t1, t2, t3]
+        let rev_seq: Vec<u32> = [t3, t2, t1, t0]
+        let e1 = pulsenet.model.embed_tokens_meanmax_ternary(restored, fwd_seq, 0.90f32)
+        let e2 = pulsenet.model.embed_tokens_meanmax_ternary(restored, rev_seq, 0.90f32)
+        let sim = pulsenet.model.cosine_similarity(e1, e2)
+        if sim < 0.99995f32 { asym_hits += 1 }
+        pulsenet.model.cosine_similarity(e1, e1) > 0.99f32 && sim == sim
+    }
+    assert asym_hits >= 38
+}

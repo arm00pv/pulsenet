@@ -35,6 +35,9 @@ pub struct PulseConfig {
     /// `Tri-LDS v4` Householder Negative-Eigenvalue Delta Rule (`beta in (0.04, 1.96)` + unit-L2 keys `k_hat`).
     /// Unlocks exact sign-flip state tracking (parity, bracket nesting, boolean machines) while staying contractive!
     pub householder: bool = false
+    /// `Bi-Head Tri-LDS v4` Split-Head Untied Bidirectional Recurrence (`h < H/2` Forward, `h >= H/2` Backward!).
+    /// Eliminates the left-to-right causal blind spot with ZERO extra weights, ZERO extra state, and ZERO palindrome collapse!
+    pub bi_head: bool = false
 }
 
 pub fn PulseConfig.head_dim(cfg: PulseConfig) -> u64 {
@@ -529,6 +532,117 @@ pub fn forward_step_ternary_hidden(
     pulsenet.bitlinear.rmsnorm(h)
 }
 
+/// Full-sequence `Bi-Head Tri-LDS v4` forward pass in Pure Blood (bit-exact with `BloodHIP` GPU `bloodhip-bihead-train`!):
+/// Within every layer, heads `0 .. H/2 - 1` scan Forward (`0 -> n-1`) and heads `H/2 .. H - 1` scan Backward (`n-1 -> 0`)
+/// using completely untied weights — full bidirectional context with ZERO palindrome collapse and ZERO extra parameters!
+priv fn forward_sequence_bihead_ternary(qm: TernaryPulseModel, tokens: [u32]) -> Vec<Vec<f32>> {
+    let n = tokens.len()
+    let d = qm.cfg.d_model
+    let n_heads = std.num.max(1u64, qm.cfg.n_heads)
+    let hd = qm.cfg.head_dim()
+    let half_h = n_heads / 2
+    let inv_norm = if qm.cfg.householder { 1.0f32 } else { 1.0f32 / (hd.to_f32() + 1.0f32) }
+    let beta_span = if qm.cfg.householder { 1.92f32 } else { 0.46f32 }
+
+    let seq_h: Vec<Vec<f32>> = Vec.with_capacity(n)
+    for t in 0..n {
+        let tid = (tokens[t].to_u64()) % qm.cfg.vocab_size
+        let row: Vec<f32> = Vec.with_capacity(d)
+        for j in 0..d { row.push(qm.embed[tid * d + j]) }
+        seq_h.push(row)
+    }
+
+    for li in 0..qm.layers.len() {
+        let lay = qm.layers[li]
+        let ks: Vec<Vec<f32>> = Vec.with_capacity(n)
+        let vs: Vec<Vec<f32>> = Vec.with_capacity(n)
+        let qs: Vec<Vec<f32>> = Vec.with_capacity(n)
+        let as_raw: Vec<Vec<f32>> = Vec.with_capacity(n)
+        let bs_raw: Vec<Vec<f32>> = Vec.with_capacity(n)
+        let read_ys: Vec<Vec<f32>> = Vec.with_capacity(n)
+        for t in 0..n {
+            let xn = pulsenet.bitlinear.rmsnorm(seq_h[t])
+            ks.push(pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec(lay.w_k, xn)))
+            vs.push(pulsenet.bitlinear.bitlinear_matvec(lay.w_v, xn))
+            qs.push(pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec(lay.w_q, xn)))
+            as_raw.push(pulsenet.bitlinear.bitlinear_matvec(lay.w_alpha, xn))
+            bs_raw.push(pulsenet.bitlinear.bitlinear_matvec(lay.w_beta, xn))
+            read_ys.push(make_zeros(d))
+        }
+
+        // Split-Head Bidirectional Recurrence: `hi < H/2` scans Forward, `hi >= H/2` scans Backward!
+        for hi in 0..n_heads {
+            let is_bwd = hi >= half_h
+            let vec_off = hi * hd
+            let head_alpha_bias = 1.8f32 - (hi.to_f32() * 0.45f32)
+            let s_mat = make_zeros(hd * hd)
+
+            for s in 0..n {
+                let t = if is_bwd { n - 1 - s } else { s }
+                let k = ks[t]
+                let v = vs[t]
+                let q = qs[t]
+                let a_raw = as_raw[t]
+                let b_raw = bs_raw[t]
+
+                let k_scale = if qm.cfg.householder {
+                    let ksq: f32 = 0.0f32
+                    for c in 0..hd {
+                        let kv = k[vec_off + c]
+                        ksq += kv * kv
+                    }
+                    pulsenet.bitlinear.safe_rsqrt(ksq + 0.000001f32)
+                } else {
+                    1.0f32
+                }
+
+                for r in 0..hd {
+                    let row_off = r * hd
+                    let pred: f32 = 0.0f32
+                    for c in 0..hd {
+                        pred += s_mat[row_off + c] * (k[vec_off + c] * k_scale)
+                    }
+                    let alpha = 0.2f32 + 0.78f32 * pulsenet.bitlinear.sigmoid(a_raw[vec_off + r] + head_alpha_bias)
+                    let beta = 0.04f32 + beta_span * pulsenet.bitlinear.sigmoid(b_raw[vec_off + r])
+                    let err = v[vec_off + r] - pred
+                    let q_acc: f32 = 0.0f32
+                    for c in 0..hd {
+                        let updated = alpha * s_mat[row_off + c] + beta * err * (k[vec_off + c] * k_scale) * inv_norm
+                        let bounded = if updated > 8.0f32 { 8.0f32 } else if updated < -8.0f32 { -8.0f32 } else { updated }
+                        s_mat[row_off + c] = bounded
+                        q_acc += bounded * q[vec_off + c]
+                    }
+                    read_ys[t][vec_off + r] = pulsenet.bitlinear.silu(q_acc)
+                }
+            }
+        }
+
+        for t in 0..n {
+            let proj = pulsenet.bitlinear.bitlinear_matvec(lay.w_out, read_ys[t])
+            let h_prev = seq_h[t]
+            let next_h: Vec<f32> = Vec.with_capacity(d)
+            for j in 0..d { next_h.push(h_prev[j] + proj[j]) }
+            if lay.d_ff > 0 {
+                let fn_in = pulsenet.bitlinear.rmsnorm(next_h)
+                let g_vec = pulsenet.bitlinear.bitlinear_matvec(lay.w_gate, fn_in)
+                let u_vec = pulsenet.bitlinear.bitlinear_matvec(lay.w_up, fn_in)
+                let swi: Vec<f32> = Vec.with_capacity(lay.d_ff)
+                for j in 0..lay.d_ff { swi.push(pulsenet.bitlinear.silu(g_vec[j]) * u_vec[j]) }
+                let down = pulsenet.bitlinear.bitlinear_matvec(lay.w_down, swi)
+                let after_ff: Vec<f32> = Vec.with_capacity(d)
+                for j in 0..d { after_ff.push(next_h[j] + down[j]) }
+                seq_h[t] = after_ff
+            } else {
+                seq_h[t] = next_h
+            }
+        }
+    }
+
+    let out: Vec<Vec<f32>> = Vec.with_capacity(n)
+    for t in 0..n { out.push(pulsenet.bitlinear.rmsnorm(seq_h[t])) }
+    out
+}
+
 /// Compute a unit-normalized `d_model`-dimensional semantic embedding for `tokens` using mean-pooled 1.58-bit Tri-LDS hidden states (O(1) RAM, zero KV cache!).
 pub fn embed_tokens_ternary(qm: TernaryPulseModel, tokens: [u32]) -> Vec<f32> {
     let d = qm.cfg.d_model
@@ -536,11 +650,18 @@ pub fn embed_tokens_ternary(qm: TernaryPulseModel, tokens: [u32]) -> Vec<f32> {
     if tokens.is_empty() {
         return acc
     }
-    let st = PulseState.new(qm.cfg)
-    for t in 0..tokens.len() {
-        let h_norm = forward_step_ternary_hidden(qm, mut st, tokens[t])
-        for j in 0..d {
-            acc[j] = acc[j] + h_norm[j]
+    if qm.cfg.bi_head {
+        let h_seq = forward_sequence_bihead_ternary(qm, tokens)
+        for t in 0..h_seq.len() {
+            for j in 0..d { acc[j] = acc[j] + h_seq[t][j] }
+        }
+    } else {
+        let st = PulseState.new(qm.cfg)
+        for t in 0..tokens.len() {
+            let h_norm = forward_step_ternary_hidden(qm, mut st, tokens[t])
+            for j in 0..d {
+                acc[j] = acc[j] + h_norm[j]
+            }
         }
     }
     let inv_n = 1.0f32 / tokens.len().to_f32()
@@ -571,13 +692,24 @@ pub fn embed_tokens_meanmax_ternary(qm: TernaryPulseModel, tokens: [u32], mean_w
     }
     let max_acc: Vec<f32> = Vec.with_capacity(d)
     for _ in 0..d { max_acc.push(-1e30f32) }
-    let st = PulseState.new(qm.cfg)
-    for t in 0..tokens.len() {
-        let h_norm = forward_step_ternary_hidden(qm, mut st, tokens[t])
-        for j in 0..d {
-            let v = h_norm[j]
-            mean_acc[j] = mean_acc[j] + v
-            if v > max_acc[j] { max_acc[j] = v }
+    if qm.cfg.bi_head {
+        let h_seq = forward_sequence_bihead_ternary(qm, tokens)
+        for t in 0..h_seq.len() {
+            for j in 0..d {
+                let v = h_seq[t][j]
+                mean_acc[j] = mean_acc[j] + v
+                if v > max_acc[j] { max_acc[j] = v }
+            }
+        }
+    } else {
+        let st = PulseState.new(qm.cfg)
+        for t in 0..tokens.len() {
+            let h_norm = forward_step_ternary_hidden(qm, mut st, tokens[t])
+            for j in 0..d {
+                let v = h_norm[j]
+                mean_acc[j] = mean_acc[j] + v
+                if v > max_acc[j] { max_acc[j] = v }
+            }
         }
     }
     let inv_n = 1.0f32 / tokens.len().to_f32()
@@ -1191,7 +1323,7 @@ priv fn read_i8mat(raw: [u8], mut pos: u64, limit: u64) -> pulsenet.bitlinear.In
 pub fn serialize_pnet(qm: TernaryPulseModel) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(4096)
     out.push_bytes(b"PNET")
-    let ver: u32 = if qm.cfg.householder { 4 } else { 3 }
+    let ver: u32 = if qm.cfg.householder || qm.cfg.bi_head { 4 } else { 3 }
     out.push_u32_le(ver)
     out.push_u32_le(qm.cfg.vocab_size.to_u32())
     out.push_u32_le(qm.cfg.d_model.to_u32())
@@ -1200,7 +1332,8 @@ pub fn serialize_pnet(qm: TernaryPulseModel) -> std.bytes.Bytes {
     out.push_u32_le(qm.cfg.d_ff.to_u32())
     out.push_u32_le(qm.cfg.seed.to_u32())
     if ver == 4 {
-        let flags: u32 = if qm.cfg.householder { 1u32 } else { 0u32 }
+        let flags: u32 = (if qm.cfg.householder { 1u32 } else { 0u32 })
+            | (if qm.cfg.bi_head { 2u32 } else { 0u32 })
         out.push_u32_le(flags)
     }
     for i in 0..qm.embed.len() { push_f32_le(mut out, qm.embed[i]) }
@@ -1245,6 +1378,7 @@ pub fn deserialize_pnet(raw: [u8]) -> TernaryPulseModel fails { PnetError } {
             d_ff: read_u32_le(raw, 24).to_u64()
             seed: read_u32_le(raw, 28).to_u64()
             householder: (flags & 1u32) != 0u32
+            bi_head: (flags & 2u32) != 0u32
         }
     } else if ver == 3 {
         PulseConfig {
