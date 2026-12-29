@@ -86,7 +86,7 @@ priv fn make_attr_ints(name: str, vals: [i64]) -> std.bytes.Bytes {
     let a = std.bytes.Bytes.with_capacity(32)
     push_field_str(mut a, 1, name)
     for i in 0..vals.len() {
-        push_field_varint_i64(mut a, 7, vals[i])
+        push_field_varint_i64(mut a, 8, vals[i]) // AttributeProto.ints = field 8 (field 7 is floats!)
     }
     push_field_varint(mut a, 20, 7) // AttributeType.INTS = 7
     a
