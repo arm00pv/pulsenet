@@ -234,6 +234,7 @@ pub fn main() -> u8 {
                 let text_a = "PulseNet"
                 let text_b = ""
                 let bidir = false
+                let pool_mode = "mean"
                 let i: u64 = 1
                 while i < args.len() {
                     if args[i] == "--model" && i + 1 < args.len() {
@@ -247,6 +248,9 @@ pub fn main() -> u8 {
                         i += 2
                     } else if args[i] == "--compare" && i + 1 < args.len() {
                         text_b = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--pool" && i + 1 < args.len() {
+                        pool_mode = args[i + 1].clone()
                         i += 2
                     } else if args[i] == "--bidir" {
                         bidir = true
@@ -268,6 +272,10 @@ pub fn main() -> u8 {
                         }
                         let ea = if bidir {
                             pulsenet.model.embed_tokens_bidirectional_ternary(qm, ids_a)
+                        } else if pool_mode == "meanmax90" {
+                            pulsenet.model.embed_tokens_meanmax_ternary(qm, ids_a, 0.90f32)
+                        } else if pool_mode == "meanmax75" {
+                            pulsenet.model.embed_tokens_meanmax_ternary(qm, ids_a, 0.75f32)
                         } else {
                             pulsenet.model.embed_tokens_ternary(qm, ids_a)
                         }
@@ -278,6 +286,10 @@ pub fn main() -> u8 {
                             }
                             let eb = if bidir {
                                 pulsenet.model.embed_tokens_bidirectional_ternary(qm, ids_b)
+                            } else if pool_mode == "meanmax90" {
+                                pulsenet.model.embed_tokens_meanmax_ternary(qm, ids_b, 0.90f32)
+                            } else if pool_mode == "meanmax75" {
+                                pulsenet.model.embed_tokens_meanmax_ternary(qm, ids_b, 0.75f32)
                             } else {
                                 pulsenet.model.embed_tokens_ternary(qm, ids_b)
                             }

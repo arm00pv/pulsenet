@@ -452,14 +452,15 @@ priv fn handle_openai_chat(mut srv: PulseServer, body: str) -> HttpResponse {
 /// and zero KV cache — drop-in neural embedding server for `VaultIR`, Graph-RAG & Long-Term Memory!
 priv fn handle_openai_embeddings(srv: PulseServer, body: str) -> HttpResponse {
     let cur = std.json.Cursor.new(body)
-    let parsed: Option<(str, str, u64, bool)> = try {
+    let parsed: Option<(str, str, u64, bool, str)> = try {
         let inp_txt = cur.str_or("input", "")?
         let model_req = cur.str_or("model", srv.model_label)?
         let req_dim = cur.u64_or("dimensions", 0)?
         let req_bidir = cur.bool_or("bidirectional", srv.bidir_embed)?
-        Option<(str, str, u64, bool)>.Some((inp_txt, model_req, req_dim, req_bidir))
+        let req_pool = cur.str_or("pooling", "mean")?
+        Option<(str, str, u64, bool, str)>.Some((inp_txt, model_req, req_dim, req_bidir, req_pool))
     } catch {
-        std.json.Bad { .. } => Option<(str, str, u64, bool)>.None
+        std.json.Bad { .. } => Option<(str, str, u64, bool, str)>.None
     }
     let Some(inp) = parsed else {
         return json_err(400, "Invalid embeddings JSON: expected {\"input\":\"...\",\"model\":\"pulse-embed\"}")
@@ -467,6 +468,10 @@ priv fn handle_openai_embeddings(srv: PulseServer, body: str) -> HttpResponse {
     let pids = encode_text(srv, inp.0)
     let full_vec = if inp.3 {
         pulsenet.model.embed_tokens_bidirectional_ternary(srv.qmodel, pids)
+    } else if inp.4 == "meanmax90" {
+        pulsenet.model.embed_tokens_meanmax_ternary(srv.qmodel, pids, 0.90f32)
+    } else if inp.4 == "meanmax75" {
+        pulsenet.model.embed_tokens_meanmax_ternary(srv.qmodel, pids, 0.75f32)
     } else {
         pulsenet.model.embed_tokens_ternary(srv.qmodel, pids)
     }

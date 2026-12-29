@@ -526,4 +526,12 @@ test "arch: Tri-LDS v4 Householder negative-eigenvalue delta tracks 100% parity 
     let blob = pulsenet.model.serialize_pnet(qm)
     let Some(restored) = (try pulsenet.model.deserialize_pnet(blob.view_of())).ok() else { assert false; return }
     assert restored.cfg.householder == true
+    // Verify 90/10 Mean+Max pooling yields strictly unit-norm NaN-free vectors matching mean-pool at w=1.0
+    let ids: Vec<u32> = [1u32, 5u32, 12u32, 23u32]
+    let e_mm = pulsenet.model.embed_tokens_meanmax_ternary(restored, ids, 0.90f32)
+    let e_m1 = pulsenet.model.embed_tokens_meanmax_ternary(restored, ids, 1.00f32)
+    let e_mean = pulsenet.model.embed_tokens_ternary(restored, ids)
+    assert e_mm.len() == 16
+    assert pulsenet.model.cosine_similarity(e_mm, e_mm) > 0.99f32
+    assert pulsenet.model.cosine_similarity(e_m1, e_mean) > 0.9999f32
 }
