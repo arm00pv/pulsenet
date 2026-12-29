@@ -19,17 +19,18 @@ priv fn has_flag(args: [str], flag: str) -> bool {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    print_line("PulseNet v1.5.0 — Online TTT-GD + Pure-Blood INT8 .pnet->.onnx + Bi-Pulse 1.58-bit Tri-LDS + BloodHIP GPU (Native Blood)")?
+    print_line("PulseNet v1.6.0 — LoRA-TTT (.pstate v2) + Tri-LDS v4 Householder + Pure-Blood INT8 ONNX + BloodHIP GPU (Native Blood)")?
     print_line("")?
     print_line("Usage: pulsenet <command> [options]")?
     print_line("")?
     print_line("Commands:")?
     print_line("  bench       [--json]                                       Train with STE QAT + AdamW, verify 1.58-bit parity & .pnet v3")?
+    print_line("  arch-ablation                                              A/B proof: Tri-LDS v3 (+eig) vs Tri-LDS v4 Householder (-eig) state tracking")?
     print_line("  codec-bench [--json]                                       Benchmark native Blood Vision, RGB, Video-Delta & Audio FSQ Codecs")?
     print_line("  codec-eval  --pcodec F.pcodec [--json]                     Evaluate a BLAKE3-verified Learned Neural FSQ Codec (.pcodec v1)")?
     print_line("  train     <file> [--epochs 40] [--heads 4] [--out F.pnet]  Train on CPU in pure Blood & save BLAKE3 .pnet v3")?
     print_line("  train-gpu [--mode lm|embed] [--corpus F] [--out F.pnet]    Orchestrate zero-PyTorch BloodHIP native AMD ROCm GPU training")?
-    print_line("  adapt     --model F.pnet --text TEXT|--file F [--eval-file HELDOUT] [--tokenizer T.btok] [--steps 6] [--lr 0.5] [--state-in S] [--state-out S]")?
+    print_line("  adapt     --model F.pnet --text TEXT|--file F [--eval-file HELDOUT] [--tokenizer T.btok] [--steps 10] [--lr 0.35] [--state-in S] [--state-out S]")?
     print_line("  export-onnx --model F.pnet --out F.onnx [--quant int8|fp32] [--tokenizer T.btok] [--bundle-dir DIR]")?
     print_line("  generate --model F.pnet --prompt TEXT [--max-tokens 48] [--state-in S.pstate] [--state-out S.pstate]")?
     print_line("  serve    [--port 8795] [--d-model 32] [--layers 2] [--heads 4]")?
@@ -220,7 +221,13 @@ pub fn main() -> u8 {
                 print_usage()?
             } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
                 let abi = pulsenet.ffi.pulsenet_version_abi()
-                print_line("pulsenet 1.5.0 (abi=${abi}, Online TTT-GD + Pure-Blood INT8 .pnet->.onnx + Bi-Pulse + 5.5x BitLinear + OpenAI MRL)")?
+                print_line("pulsenet 1.6.0 (abi=${abi}, LoRA-TTT .pstate v2 + Tri-LDS v4 Householder + INT8 .pnet->.onnx + Bi-Pulse + MRL)")?
+            } else if cmd == "arch-ablation" {
+                let n_steps: u64 = 16
+                let (v3_hits, v4_hits) = pulsenet.model.bench_householder_state_tracking(n_steps)
+                print_line("PulseNet Tri-LDS v3 (+eig) vs Tri-LDS v4 Householder (-eig) Parity State-Tracking Ablation")?
+                print_line("  Tri-LDS v3 (beta <= 0.50, positive eigenvalues): ${v3_hits}/${n_steps} sign-flip parity accuracy")?
+                print_line("  Tri-LDS v4 (beta <= 1.96, Householder -eig)    : ${v4_hits}/${n_steps} sign-flip parity accuracy")?
             } else if cmd == "embed" {
                 let model_path = "model.pnet"
                 let tok_path = ""
@@ -453,8 +460,8 @@ pub fn main() -> u8 {
                 let state_in = ""
                 let state_out = ""
                 let eval_file = ""
-                let steps: u64 = 6
-                let lr: f32 = 0.5f32
+                let steps: u64 = 4
+                let lr: f32 = 0.08f32
                 let i: u64 = 1
                 while i < args.len() {
                     if args[i] == "--model" && i + 1 < args.len() {
@@ -479,10 +486,10 @@ pub fn main() -> u8 {
                         state_out = args[i + 1].clone()
                         i += 2
                     } else if args[i] == "--steps" && i + 1 < args.len() {
-                        steps = std.num.max(1u64, std.num.parse_u64(args[i + 1]) ?? 6)
+                        steps = std.num.max(1u64, std.num.parse_u64(args[i + 1]) ?? 4)
                         i += 2
                     } else if args[i] == "--lr" && i + 1 < args.len() {
-                        let lr_d = std.num.parse_f64(args[i + 1]) ?? 0.5
+                        let lr_d = std.num.parse_f64(args[i + 1]) ?? 0.08
                         lr = lr_d.to_f32()
                         i += 2
                     } else {
@@ -517,13 +524,7 @@ pub fn main() -> u8 {
                                 .Some(v) => pulsenet.btok.encode_bpe(v, text)
                                 .None => pulsenet.model.bytes_to_ids(text)
                             }
-                            let base_st = pulsenet.model.PulseState {
-                                n_layers: st.n_layers
-                                n_heads: st.n_heads
-                                head_dim: st.head_dim
-                                steps: st.steps
-                                mem: st.mem.clone()
-                            }
+                            let base_st = st.clone_state()
                             let rep = pulsenet.model.adapt_state_ttt(qm, mut st, ids, steps, lr)
                             if !eval_file.is_empty() {
                                 if (try std.sys.Fs.read_text(eval_file)).ok() is .Some(etxt) {
@@ -533,7 +534,7 @@ pub fn main() -> u8 {
                                     }
                                     let held_base = pulsenet.model.eval_ternary_loss_with_state(qm, base_st, eids)
                                     let held_adapt = pulsenet.model.eval_ternary_loss_with_state(qm, st, eids)
-                                    print_line("PulseNet TTT Held-Out Eval (${eids.len()} unseen tok) | loss ${held_base} -> ${held_adapt} | ppl ${pulsenet.bitlinear.safe_exp(held_base)} -> ${pulsenet.bitlinear.safe_exp(held_adapt)}")?
+                                    print_line("PulseNet LoRA-TTT Held-Out Eval (${eids.len()} unseen tok) | loss ${held_base} -> ${held_adapt} | ppl ${pulsenet.bitlinear.safe_exp(held_base)} -> ${pulsenet.bitlinear.safe_exp(held_adapt)}")?
                                 }
                             }
                             if !state_out.is_empty() {

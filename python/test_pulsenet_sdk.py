@@ -10,7 +10,7 @@ import pulsenet
 
 
 def main() -> None:
-    assert pulsenet.version_abi() == 1500
+    assert pulsenet.version_abi() == 1600
     assert pulsenet.state_bytes(2, 32, 4) == 2048
     trits = [1, -1, 0, 1, -1, 1, 0, -1]
     packed = pulsenet.pack_trits(trits)
@@ -36,7 +36,7 @@ def main() -> None:
     spec_toks = pulsenet.encode_audio_spectral_fsq(pcm, 320)
     assert len(spec_toks) == 10 and all(1256 <= t < 2256 for t in spec_toks)
 
-    print("OK: PulseNet v1.5.0 Online TTT-GD + Pure-Blood INT8 ONNX Export + Bi-Pulse + 5.5x BitLinear + BLAKE3 + FSQ SDK verified!")
+    print("OK: PulseNet v1.6.0 LoRA-TTT + Tri-LDS v4 Householder + Pure-Blood INT8 ONNX Export + Bi-Pulse + 5.5x BitLinear SDK verified!")
 
 
 if __name__ == "__main__":

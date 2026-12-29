@@ -43,7 +43,7 @@ test "model: Multi-Head STE QAT + AdamW converges WITH deployed 1.58-bit ternary
 test "server: Neural Lab HTTP endpoints (/health, /stats, /v1/train, /v1/generate, /v1/draft, /ui)" {
     let cfg = pulsenet.model.PulseConfig { vocab_size: 128, d_model: 16, n_layers: 1, n_heads: 4, seed: 11 }
     let srv = pulsenet.server.PulseServer.new(cfg)
-    assert pulsenet.server.handle_request(mut srv, "GET", "/health", "").body.contains("Tri-LDS-v5-TTT-1.58bit")
+    assert pulsenet.server.handle_request(mut srv, "GET", "/health", "").body.contains("Tri-LDS-v5-LoRA-TTT-1.58bit")
     assert pulsenet.server.handle_request(mut srv, "POST", "/v1/codec/bench", "").body.contains("\"rgb_compression\":\"192x\"")
     assert pulsenet.server.handle_request(mut srv, "GET", "/v1/state/info", "").body.contains("\"format\":\"PSTATE01\"")
     assert pulsenet.server.handle_request(mut srv, "POST", "/v1/state/reset", "").body.contains("\"reset\":true")
@@ -93,7 +93,7 @@ test "server: Neural Lab HTTP endpoints (/health, /stats, /v1/train, /v1/generat
 }
 
 test "ffi: zero-Unsafe C-ABI exports match BitLinear ternary ops and BLAKE3 signing" {
-    assert pulsenet.ffi.pulsenet_version_abi() == 1500
+    assert pulsenet.ffi.pulsenet_version_abi() == 1600
     assert pulsenet.ffi.pulsenet_state_bytes(2, 32, 4) == 2048
     let trits: Vec<i8> = [1i8, -1i8, 0i8, 1i8]
     let packed: Vec<u8> = [0u8, 0u8]
@@ -511,5 +511,19 @@ test "server: POST /v1/adapt live inference-time online TTT-GD adaptation endpoi
     assert resp.status == 200
     assert resp.body.contains("\"mode\":\"ttt-gd-o1-state\"")
     assert resp.body.contains("\"kv_cache_bytes\":0")
-    assert srv.live_state.l2_energy() > 0.0f32
+    assert srv.live_state.lora_rank == 4
+    // Verify .pstate v2 (PSTATE02) BLAKE3 roundtrip preserves both recurrent mem AND rank-4 LoRA-TTT weights!
+    let blob = pulsenet.model.serialize_pstate(srv.live_state)
+    let Some(restored) = (try pulsenet.model.deserialize_pstate(blob.view_of())).ok() else { assert false; return }
+    assert restored.lora_rank == 4 && restored.lora_a == srv.live_state.lora_a && restored.lora_b == srv.live_state.lora_b
+}
+
+test "arch: Tri-LDS v4 Householder negative-eigenvalue delta tracks 100% parity flips & roundtrips .pnet v4" {
+    let (v3_hits, v4_hits) = pulsenet.model.bench_householder_state_tracking(16)
+    assert v3_hits == 8 && v4_hits == 16
+    let cfg = pulsenet.model.PulseConfig { vocab_size: 32, d_model: 16, n_layers: 2, n_heads: 4, d_ff: 32, seed: 91, householder: true }
+    let qm = pulsenet.model.PulseModel.new(cfg).quantize_ternary()
+    let blob = pulsenet.model.serialize_pnet(qm)
+    let Some(restored) = (try pulsenet.model.deserialize_pnet(blob.view_of())).ok() else { assert false; return }
+    assert restored.cfg.householder == true
 }
