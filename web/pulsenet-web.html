@@ -42,7 +42,7 @@
   <section class="card">
     <h3 style="margin-top:0">1. Load Exported PulseNet ONNX Bundle</h3>
     <div style="font-size:12px;color:var(--muted);margin-bottom:12px">
-      Export any <code>.pnet v3</code> model with Pure Blood:
+      Export any <code>.pnet v3/v4</code> model with Pure Blood:
       <code>pulsenet export-onnx --model model.pnet --tokenizer vocab.btok --quant int8 --bundle-dir ./web_bundle</code>
     </div>
     <div class="grid3">
@@ -65,8 +65,8 @@
       <h3 style="margin-top:0">2. Query &amp; Matryoshka (MRL) Dimension</h3>
       <label>Query</label>
       <input id="qInput" type="text" value="Aspirin inhibits platelet aggregation via COX-1 acetylation">
-      <div style="display:flex;gap:10px;align-items:center;margin-top:10px">
-        <div style="flex:1">
+      <div style="display:flex;gap:10px;align-items:center;margin-top:10px;flex-wrap:wrap">
+        <div style="flex:1;min-width:150px">
           <label>MRL Dimensions</label>
           <select id="mrlDim">
             <option value="768">768-D (Full)</option>
@@ -74,6 +74,14 @@
             <option value="384">384-D</option>
             <option value="256" selected>256-D (3x faster, 99% BEIR retention)</option>
             <option value="128">128-D (6x smaller)</option>
+          </select>
+        </div>
+        <div style="flex:1;min-width:150px">
+          <label>Pooling Strategy</label>
+          <select id="poolMode">
+            <option value="0.90" selected>90/10 Mean+Max (BEIR +2x)</option>
+            <option value="0.75">75/25 Mean+Max</option>
+            <option value="1.00">100% Mean-Pool</option>
           </select>
         </div>
         <button id="btnRun" onclick="runSearch()" disabled style="margin-top:16px">Embed &amp; Rank Locally</button>
@@ -151,7 +159,8 @@ async function loadBundle() {
     const t0 = performance.now();
     session = await ort.InferenceSession.create(buf, { executionProviders: providers });
     const ms = (performance.now() - t0).toFixed(0);
-    document.getElementById("epBadge").textContent = `${ep.toUpperCase()} • ${modelCfg.quantization.toUpperCase()}`;
+    const v4Tag = modelCfg.bi_head ? " • BI-HEAD v4" : (modelCfg.householder ? " • HOUSEHOLDER v4" : "");
+    document.getElementById("epBadge").textContent = `${ep.toUpperCase()} • ${modelCfg.quantization.toUpperCase()}${v4Tag}`;
     document.getElementById("statusTxt").textContent = `Loaded in ${ms} ms (${(buf.byteLength / 1048576).toFixed(2)} MiB, state=${JSON.stringify(modelCfg.state_shape)}, 0 KV cache)`;
     document.getElementById("statsOut").textContent = JSON.stringify(modelCfg, null, 2);
     document.getElementById("btnRun").disabled = false;
@@ -160,25 +169,32 @@ async function loadBundle() {
   }
 }
 
-async function embedText(text, mrlDim) {
+async function embedText(text, mrlDim, wMean) {
   const ids = encodeText(text);
   const [L, H, HD] = modelCfg.state_shape;
   const D = modelCfg.d_model;
   let stateData = new Float32Array(L * H * HD * HD);
   let stateTensor = new ort.Tensor("float32", stateData, [L, H, HD, HD]);
   const acc = new Float64Array(D);
+  const mx = new Float32Array(D);
+  mx.fill(-1e30);
   for (const tid of ids) {
     const tokTensor = new ort.Tensor("int64", BigInt64Array.from([BigInt(tid % modelCfg.vocab_size)]), [1]);
     const out = await session.run({ token_id: tokTensor, state_in: stateTensor });
     const h = out.hidden_norm.data;
-    for (let j = 0; j < D; j++) acc[j] += h[j];
+    for (let j = 0; j < D; j++) {
+      acc[j] += h[j];
+      if (h[j] > mx[j]) mx[j] = h[j];
+    }
     stateTensor = out.state_out;
   }
   const dim = Math.min(mrlDim, D);
   const vec = new Float32Array(dim);
+  const invN = 1 / Math.max(1, ids.length);
+  const wMax = 1 - wMean;
   let sq = 0;
   for (let j = 0; j < dim; j++) {
-    const v = acc[j] / Math.max(1, ids.length);
+    const v = wMean * (acc[j] * invN) + (ids.length > 0 ? wMax * mx[j] : 0);
     vec[j] = v; sq += v * v;
   }
   const inv = sq > 1e-12 ? 1 / Math.sqrt(sq) : 0;
@@ -196,14 +212,15 @@ async function runSearch() {
   const q = document.getElementById("qInput").value.trim();
   const docs = document.getElementById("docsInput").value.split("\n").map(s => s.trim()).filter(Boolean);
   const dim = parseInt(document.getElementById("mrlDim").value, 10);
+  const wMean = parseFloat(document.getElementById("poolMode").value);
   const outDiv = document.getElementById("resultsOut");
   outDiv.textContent = "Computing 1.58-bit Tri-LDS embeddings in browser...";
   const t0 = performance.now();
-  const qRes = await embedText(q, dim);
+  const qRes = await embedText(q, dim, wMean);
   const scored = [];
   let totalToks = qRes.tokens;
   for (const d of docs) {
-    const dRes = await embedText(d, dim);
+    const dRes = await embedText(d, dim, wMean);
     totalToks += dRes.tokens;
     scored.push({ doc: d, score: cosine(qRes.vec, dRes.vec), tokens: dRes.tokens });
   }
@@ -211,7 +228,7 @@ async function runSearch() {
   scored.sort((a, b) => b.score - a.score);
   document.getElementById("statsOut").textContent =
     `Query + ${docs.length} docs (${totalToks} tokens) embedded in ${elapsed.toFixed(1)} ms (${(totalToks * 1000 / elapsed).toFixed(1)} tok/s)\n` +
-    `MRL Dim: ${dim}-D | State: O(1) ${JSON.stringify(modelCfg.state_shape)} | Head: [${Array.from(qRes.vec.slice(0, 4)).map(v => v.toFixed(5)).join(", ")}]`;
+    `MRL Dim: ${dim}-D | Pool: ${Math.round(wMean*100)}/${Math.round((1-wMean)*100)} Mean+Max | State: O(1) ${JSON.stringify(modelCfg.state_shape)} | Head: [${Array.from(qRes.vec.slice(0, 4)).map(v => v.toFixed(5)).join(", ")}]`;
   outDiv.innerHTML = scored.map((r, idx) => {
     const pct = Math.max(0, Math.min(100, (r.score + 1) * 50)).toFixed(1);
     return `<div class="res-row"><strong>#${idx + 1} • cosine = ${r.score.toFixed(4)}</strong> <span style="color:var(--muted);font-size:12px">(${r.tokens} tok)</span><div>${r.doc}</div><div class="bar-wrap"><div class="bar" style="width:${pct}%"></div></div></div>`;
