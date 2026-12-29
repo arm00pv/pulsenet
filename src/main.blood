@@ -19,7 +19,7 @@ priv fn has_flag(args: [str], flag: str) -> bool {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    print_line("PulseNet v1.6.0 — LoRA-TTT (.pstate v2) + Tri-LDS v4 Householder + Pure-Blood INT8 ONNX + BloodHIP GPU (Native Blood)")?
+    print_line("PulseNet v1.6.2 — Bi-Head Tri-LDS v4 + Householder (-eig) + LoRA-TTT + 90/10 Mean+Max + INT8 ONNX (Native Blood)")?
     print_line("")?
     print_line("Usage: pulsenet <command> [options]")?
     print_line("")?
@@ -221,7 +221,7 @@ pub fn main() -> u8 {
                 print_usage()?
             } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
                 let abi = pulsenet.ffi.pulsenet_version_abi()
-                print_line("pulsenet 1.6.0 (abi=${abi}, LoRA-TTT .pstate v2 + Tri-LDS v4 Householder + INT8 .pnet->.onnx + Bi-Pulse + MRL)")?
+                print_line("pulsenet 1.6.2 (abi=${abi}, Bi-Head Tri-LDS v4 + Householder -eig + LoRA-TTT + 90/10 Mean+Max + INT8 ONNX + MRL)")?
             } else if cmd == "arch-ablation" {
                 let n_steps: u64 = 16
                 let (v3_hits, v4_hits) = pulsenet.model.bench_householder_state_tracking(n_steps)
@@ -294,9 +294,11 @@ pub fn main() -> u8 {
                                 pulsenet.model.embed_tokens_ternary(qm, ids_b)
                             }
                             let sim = pulsenet.model.cosine_similarity(ea, eb)
-                            print_line("PulseNet Embed (d=${ea.len()}) | cosine_similarity = ${sim}")?
+                            let arch_tag = if qm.cfg.bi_head { "Bi-Head-v4" } else if qm.cfg.householder { "Householder-v4" } else { "Tri-LDS-v3" }
+                            print_line("PulseNet Embed (${arch_tag}, pool=${pool_mode}, d=${ea.len()}) | cosine_similarity = ${sim}")?
                         } else {
-                            print_line("PulseNet Embed (d=${ea.len()}, tokens=${ids_a.len()}) | head=[${ea[0]}, ${ea[1]}, ${ea[2]}, ${ea[3]}]")?
+                            let arch_tag = if qm.cfg.bi_head { "Bi-Head-v4" } else if qm.cfg.householder { "Householder-v4" } else { "Tri-LDS-v3" }
+                            print_line("PulseNet Embed (${arch_tag}, pool=${pool_mode}, d=${ea.len()}, tokens=${ids_a.len()}) | head=[${ea[0]}, ${ea[1]}, ${ea[2]}, ${ea[3]}]")?
                         }
                     }
                     .Err(_) => {
