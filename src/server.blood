@@ -461,7 +461,8 @@ priv fn handle_openai_embeddings(srv: PulseServer, body: str) -> HttpResponse {
         let model_req = cur.str_or("model", srv.model_label)?
         let req_dim = cur.u64_or("dimensions", 0)?
         let req_bidir = cur.bool_or("bidirectional", srv.bidir_embed)?
-        let req_pool = cur.str_or("pooling", "mean")?
+        let def_pool = if srv.qmodel.cfg.bi_head { "meanmax90" } else { "mean" }
+        let req_pool = cur.str_or("pooling", def_pool)?
         Option<(str, str, u64, bool, str)>.Some((inp_txt, model_req, req_dim, req_bidir, req_pool))
     } catch {
         std.json.Bad { .. } => Option<(str, str, u64, bool, str)>.None
