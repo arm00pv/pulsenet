@@ -95,6 +95,9 @@ typedef struct {
     uint32_t merge_count;
     uint32_t *merge_l;
     uint32_t *merge_r;
+    uint64_t *ht_keys;
+    uint32_t *ht_vals;
+    uint32_t ht_mask;
     uint8_t **pieces;
     uint32_t *lens;
 } BtokVocab;
@@ -496,12 +499,24 @@ static int load_btok(const char *path, BtokVocab *v) {
         v->pieces[b][0] = (uint8_t)b;
         v->lens[b] = 1;
     }
+    uint32_t ht_cap = 1024;
+    while (ht_cap < (mcount + 16u) * 2u) ht_cap <<= 1;
+    v->ht_mask = ht_cap - 1u;
+    v->ht_keys = (uint64_t *)calloc(ht_cap, sizeof(uint64_t));
+    v->ht_vals = (uint32_t *)calloc(ht_cap, sizeof(uint32_t));
     uint32_t cur = 256;
     for (uint32_t i = 0; i < mcount; i++) {
         uint32_t l = rd_u32(buf, &pos);
         uint32_t r = rd_u32(buf, &pos);
         v->merge_l[i] = l;
         v->merge_r[i] = r;
+        uint64_t pk = (((uint64_t)l << 32) | (uint64_t)r) + 1ULL;
+        uint32_t slot = (uint32_t)((pk * 11400714819323198485ULL) >> 32) & v->ht_mask;
+        while (v->ht_keys[slot] != 0ULL && v->ht_keys[slot] != pk) slot = (slot + 1u) & v->ht_mask;
+        if (v->ht_keys[slot] == 0ULL) {
+            v->ht_keys[slot] = pk;
+            v->ht_vals[slot] = cur;
+        }
         uint32_t tot = v->lens[l] + v->lens[r];
         v->pieces[cur] = (uint8_t *)malloc(tot);
         memcpy(v->pieces[cur], v->pieces[l], v->lens[l]);
@@ -523,15 +538,31 @@ static int load_btok(const char *path, BtokVocab *v) {
     return 0;
 }
 
+static inline uint32_t btok_lookup_pair(const BtokVocab *v, uint32_t l, uint32_t r) {
+    uint64_t pk = (((uint64_t)l << 32) | (uint64_t)r) + 1ULL;
+    uint32_t slot = (uint32_t)((pk * 11400714819323198485ULL) >> 32) & v->ht_mask;
+    while (v->ht_keys[slot] != 0ULL) {
+        if (v->ht_keys[slot] == pk) return v->ht_vals[slot];
+        slot = (slot + 1u) & v->ht_mask;
+    }
+    return 0xFFFFFFFFu;
+}
+
 static size_t encode_btok(const BtokVocab *v, const char *text, uint32_t *out_ids) {
     size_t n = strlen(text);
     for (size_t i = 0; i < n; i++) out_ids[i] = (uint8_t)text[i];
-    for (uint32_t mi = 0; mi < v->merge_count && n >= 2; mi++) {
-        uint32_t l = v->merge_l[mi], r = v->merge_r[mi], nid = 256u + mi;
+    if (v->ht_keys == NULL || v->merge_count == 0) return n;
+    while (n >= 2) {
+        uint32_t best = 0xFFFFFFFFu, bl = 0, br = 0;
+        for (size_t i = 0; i + 1 < n; i++) {
+            uint32_t rank = btok_lookup_pair(v, out_ids[i], out_ids[i + 1]);
+            if (rank < best) { best = rank; bl = out_ids[i]; br = out_ids[i + 1]; }
+        }
+        if (best == 0xFFFFFFFFu) break;
         size_t w = 0;
         for (size_t i = 0; i < n; ) {
-            if (i + 1 < n && out_ids[i] == l && out_ids[i + 1] == r) {
-                out_ids[w++] = nid;
+            if (i + 1 < n && out_ids[i] == bl && out_ids[i + 1] == br) {
+                out_ids[w++] = best;
                 i += 2;
             } else {
                 out_ids[w++] = out_ids[i++];
@@ -1039,7 +1070,7 @@ static int run_http_server(
             snprintf(
                 resp, RESP_CAP,
                 "{\"status\":\"ok\",\"engine\":\"pulsenet-edge\",\"arch\":\"Bi-Head-Tri-LDS-v4-Hybrid-1.58bit\","
-                "\"version\":\"1.2.0\",\"bi_head\":%s,\"householder\":%s,\"backend\":\"%s-%dT\",\"vocab_size\":%u,\"d_model\":%u,"
+                "\"version\":\"1.2.1\",\"bi_head\":%s,\"householder\":%s,\"backend\":\"%s-%dT\",\"vocab_size\":%u,\"d_model\":%u,"
                 "\"n_layers\":%u,\"n_heads\":%u,\"o1_state_bytes\":%zu,\"kv_cache_bytes\":0}",
                 m->bi_head ? "true" : "false", m->householder ? "true" : "false",
                 PULSENET_HAS_NEON ? "NEON" : (PULSENET_HAS_AVX2 ? "AVX2" : "SCALAR"), g_num_threads,
