@@ -1685,3 +1685,58 @@ pub fn expand_vocab_ternary(
     }
     (expanded, exact_hits, avg_hits)
 }
+
+/// Pure-Blood Function-Preserving Residual Depth Expansion (`L -> 2L`, e.g., `3L -> 6L`)!
+/// Interleaves each learned layer `l` with an identity-initialized clone `l*` whose gating/key/value/FFN-gate
+/// projections start in the learned basin while residual output scales (`w_out`, `w_down`) are attenuated to `1e-5`,
+/// preserving the exact pre-trained embedding function at step 0 (`cos > 0.9999`) with non-zero step-1 gradients!
+pub fn expand_depth_ternary(qm: TernaryPulseModel) -> TernaryPulseModel {
+    let new_layers: Vec<TernaryLayer> = Vec.with_capacity(qm.layers.len() * 2)
+    for l in 0..qm.layers.len() {
+        let src = qm.layers[l]
+        new_layers.push(src.clone())
+        let w_out_id = pulsenet.bitlinear.TernaryMatrix {
+            rows: src.w_out.rows
+            cols: src.w_out.cols
+            scale: 0.00001f32
+            packed: src.w_out.packed.clone()
+        }
+        let w_down_id = pulsenet.bitlinear.TernaryMatrix {
+            rows: src.w_down.rows
+            cols: src.w_down.cols
+            scale: 0.00001f32
+            packed: src.w_down.packed.clone()
+        }
+        new_layers.push(TernaryLayer {
+            d: src.d
+            d_ff: src.d_ff
+            w_k: src.w_k.clone()
+            w_v: src.w_v.clone()
+            w_q: src.w_q.clone()
+            w_alpha: src.w_alpha.clone()
+            w_beta: src.w_beta.clone()
+            w_out: w_out_id
+            w_gate: src.w_gate.clone()
+            w_up: src.w_up.clone()
+            w_down: w_down_id
+        })
+    }
+    let new_cfg = PulseConfig {
+        vocab_size: qm.cfg.vocab_size
+        d_model: qm.cfg.d_model
+        n_layers: new_layers.len()
+        n_heads: qm.cfg.n_heads
+        d_ff: qm.cfg.d_ff
+        seed: qm.cfg.seed
+        householder: qm.cfg.householder
+        bi_head: qm.cfg.bi_head
+        conv1d_io: qm.cfg.conv1d_io
+    }
+    TernaryPulseModel {
+        cfg: new_cfg
+        embed: qm.embed.clone()
+        layers: new_layers
+        lm_head: qm.lm_head.clone()
+        lm_bias: qm.lm_bias.clone()
+    }
+}

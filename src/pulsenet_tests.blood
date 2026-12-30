@@ -607,3 +607,24 @@ test "arch: Pure-Blood vocab-expand (zero-shot subword embedding transfer) prese
     let Some(res) = (try pulsenet.model.deserialize_pnet(blob.view_of())).ok() else { assert false; return }
     assert res.cfg.vocab_size == 258 && res.cfg.bi_head == true
 }
+
+test "verify: property proof that Pure-Blood depth-expand (L -> 2L) preserves Bi-Head embeddings (cos > 0.9999, 20 trials)" {
+    let cfg = pulsenet.model.PulseConfig { vocab_size: 32, d_model: 16, n_layers: 2, n_heads: 4, d_ff: 32, seed: 123, bi_head: true }
+    let qm = pulsenet.model.PulseModel.new(cfg).quantize_ternary()
+    let exp = pulsenet.model.expand_depth_ternary(qm)
+    assert exp.cfg.n_layers == 4 && exp.cfg.bi_head == true && exp.layers.len() == 4
+    let blob = pulsenet.model.serialize_pnet(exp)
+    let Some(restored) = (try pulsenet.model.deserialize_pnet(blob.view_of())).ok() else { assert false; return }
+    assert restored.cfg.n_layers == 4
+    verify.property(seed: 7077, trials: 20) { mut t =>
+        let seq: Vec<u32> = [
+            t.uint_span(0, 31).to_u32(),
+            t.uint_span(0, 31).to_u32(),
+            t.uint_span(0, 31).to_u32(),
+            t.uint_span(0, 31).to_u32(),
+        ]
+        let e1 = pulsenet.model.embed_tokens_meanmax_ternary(qm, seq, 0.90f32)
+        let e2 = pulsenet.model.embed_tokens_meanmax_ternary(restored, seq, 0.90f32)
+        pulsenet.model.cosine_similarity(e1, e2) > 0.9999f32
+    }
+}
