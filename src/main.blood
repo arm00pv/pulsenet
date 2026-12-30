@@ -19,7 +19,7 @@ priv fn has_flag(args: [str], flag: str) -> bool {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    print_line("PulseNet v1.7.2 — Bi-Head Tri-LDS v4 + Full-Sequence ONNX Scan + Batched MRL Embeddings + Vocab Transfer + LoRA-TTT (Native Blood)")?
+    print_line("PulseNet v1.7.3 — Bi-Head Tri-LDS v4 + Pure-Blood depth-expand (L->2L) + ONNX Scan + Batched MRL + Vocab Transfer + LoRA-TTT (Native Blood)")?
     print_line("")?
     print_line("Usage: pulsenet <command> [options]")?
     print_line("")?
@@ -223,7 +223,7 @@ pub fn main() -> u8 {
                 print_usage()?
             } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
                 let abi = pulsenet.ffi.pulsenet_version_abi()
-                print_line("pulsenet 1.7.2 (abi=${abi}, Bi-Head Tri-LDS v4 + Full-Sequence ONNX Scan + Batched MRL + Vocab Transfer + Householder -eig + LoRA-TTT)")?
+                print_line("pulsenet 1.7.3 (abi=${abi}, Bi-Head Tri-LDS v4 + depth-expand L->2L + ONNX Scan + Batched MRL + Vocab Transfer + Householder -eig + LoRA-TTT)")?
             } else if cmd == "arch-ablation" {
                 let n_steps: u64 = 16
                 let (v3_hits, v4_hits) = pulsenet.model.bench_householder_state_tracking(n_steps)
