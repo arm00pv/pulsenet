@@ -1583,3 +1583,105 @@ pub fn load_pstate_file(path: str) -> PulseState needs { std.sys.Fs } fails { Pn
     }
     deserialize_pstate(raw_vec)?
 }
+
+/// Zero-Shot Subword Embedding Transfer (`old_vocab -> new_vocab`, e.g., `5K -> 16K` or `16K -> 32K`) in Pure Blood!
+/// Initializes every token `t` in `new_vocab` by averaging the `qm.embed` vectors of its constituent `old_vocab`
+/// subwords (`encode_bpe_bytes(old_vocab, new_vocab.token_bytes[t])`), copies ALL 1.58-bit ternary layers & `.pnet v4`
+/// architectural flags (`bi_head`, `householder`, `conv1d_io`) verbatim, and returns a BLAKE3-ready expanded model!
+pub fn expand_vocab_ternary(
+    qm: TernaryPulseModel,
+    old_vocab: pulsenet.btok.BpeVocab,
+    new_vocab: pulsenet.btok.BpeVocab,
+) -> (TernaryPulseModel, u64, u64) {
+    let old_v = qm.cfg.vocab_size
+    let new_v = new_vocab.vocab_size()
+    let d = qm.cfg.d_model
+    let new_embed: Vec<f32> = Vec.with_capacity(new_v * d)
+    let new_lm_bias: Vec<f32> = Vec.with_capacity(new_v)
+    let new_lm_scales: Vec<f32> = Vec.with_capacity(new_v)
+    let new_lm_w: Vec<i8> = Vec.with_capacity(new_v * d)
+    let exact_hits: u64 = 0
+    let avg_hits: u64 = 0
+
+    for tid in 0..new_v {
+        let tb = new_vocab.token_bytes[tid]
+        let src_ids = pulsenet.btok.encode_bpe_bytes(old_vocab, tb)
+        let k = src_ids.len()
+        if k == 0 {
+            for _ in 0..d { new_embed.push(0.0f32) }
+            new_lm_bias.push(0.0f32)
+            new_lm_scales.push(0.0001f32)
+            for _ in 0..d { new_lm_w.push(0i8) }
+            continue
+        }
+        if k == 1 { exact_hits += 1 } else { avg_hits += 1 }
+        let inv_k = 1.0f32 / k.to_f32()
+        for j in 0..d {
+            let acc: f32 = 0.0f32
+            for si in 0..k {
+                let oid = (src_ids[si].to_u64()) % old_v
+                acc += qm.embed[oid * d + j]
+            }
+            new_embed.push(acc * inv_k)
+        }
+        // Transfer LM head bias & int8 row (exact for k==1, averaged + re-quantized for k>1)
+        let b_acc: f32 = 0.0f32
+        for si in 0..k {
+            let oid = (src_ids[si].to_u64()) % old_v
+            if oid < qm.lm_bias.len() { b_acc += qm.lm_bias[oid] }
+        }
+        new_lm_bias.push(b_acc * inv_k)
+        let has_lm = qm.lm_head.rows == old_v && qm.lm_head.cols == d
+        if has_lm && k == 1 {
+            let oid = (src_ids[0].to_u64()) % old_v
+            new_lm_scales.push(qm.lm_head.row_scales[oid])
+            for j in 0..d { new_lm_w.push(qm.lm_head.weights[oid * d + j]) }
+        } else if has_lm {
+            let row_f: Vec<f32> = Vec.with_capacity(d)
+            let max_abs: f32 = 0.0f32
+            for j in 0..d {
+                let w_acc: f32 = 0.0f32
+                for si in 0..k {
+                    let oid = (src_ids[si].to_u64()) % old_v
+                    w_acc += qm.lm_head.weights[oid * d + j].to_f32() * qm.lm_head.row_scales[oid]
+                }
+                let fv = w_acc * inv_k
+                let av = if fv < 0.0f32 { 0.0f32 - fv } else { fv }
+                if av > max_abs { max_abs = av }
+                row_f.push(fv)
+            }
+            let sc = if max_abs > 1e-8f32 { max_abs / 127.0f32 } else { 0.0001f32 }
+            let inv_sc = 1.0f32 / sc
+            new_lm_scales.push(sc)
+            for j in 0..d {
+                let qv = row_f[j] * inv_sc
+                let qi: i64 = if qv >= 0.0f32 { (qv + 0.5f32).to_i64() } else { 0i64 - ((0.0f32 - qv) + 0.5f32).to_i64() }
+                let cl: i64 = if qi > 127i64 { 127i64 } else if qi < -127i64 { -127i64 } else { qi }
+                new_lm_w.push(cl.to_i8())
+            }
+        } else {
+            new_lm_scales.push(0.0001f32)
+            for _ in 0..d { new_lm_w.push(0i8) }
+        }
+    }
+
+    let new_cfg = PulseConfig {
+        vocab_size: new_v
+        d_model: qm.cfg.d_model
+        n_layers: qm.cfg.n_layers
+        n_heads: qm.cfg.n_heads
+        d_ff: qm.cfg.d_ff
+        seed: qm.cfg.seed
+        householder: qm.cfg.householder
+        bi_head: qm.cfg.bi_head
+        conv1d_io: qm.cfg.conv1d_io
+    }
+    let expanded = TernaryPulseModel {
+        cfg: new_cfg
+        embed: new_embed
+        layers: qm.layers.clone()
+        lm_head: pulsenet.bitlinear.Int8Matrix { rows: new_v, cols: d, row_scales: new_lm_scales, weights: new_lm_w }
+        lm_bias: new_lm_bias
+    }
+    (expanded, exact_hits, avg_hits)
+}

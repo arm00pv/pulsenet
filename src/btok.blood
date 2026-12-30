@@ -55,10 +55,8 @@ pub fn BpeVocab.add_merge(mut v: BpeVocab, left: u32, right: u32) -> Option<u32>
     .Some(nid)
 }
 
-/// Apply greedy lowest-rank-first BPE merges over a UTF-8 string (100% lossless byte-level fallback).
-pub fn encode_bpe(v: BpeVocab, text: str) -> Vec<u32> {
-    let raw = std.bytes.of_str(text)
-    let rv = raw.view_of()
+/// Apply greedy lowest-rank-first BPE merges over raw UTF-8 bytes (100% lossless byte-level fallback).
+pub fn encode_bpe_bytes(v: BpeVocab, rv: [u8]) -> Vec<u32> {
     let ids: Vec<u32> = Vec.with_capacity(rv.len())
     for i in 0..rv.len() { ids.push(rv[i].to_u32()) }
     if ids.len() < 2 || v.merges.is_empty() { return ids }
@@ -92,6 +90,12 @@ pub fn encode_bpe(v: BpeVocab, text: str) -> Vec<u32> {
         ids = next
     }
     ids
+}
+
+/// Apply greedy lowest-rank-first BPE merges over a UTF-8 string (100% lossless byte-level fallback).
+pub fn encode_bpe(v: BpeVocab, text: str) -> Vec<u32> {
+    let raw = std.bytes.of_str(text)
+    encode_bpe_bytes(v, raw.view_of())
 }
 
 /// Decode BPE token IDs back into exact UTF-8 bytes/string (O(N), zero loss).

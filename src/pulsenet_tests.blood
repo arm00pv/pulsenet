@@ -578,3 +578,24 @@ test "verify: property proof that Bi-Head Tri-LDS v4 (.pnet v4) is unit-norm AND
     let f7_onnx = pulsenet.onnx.export_pnet_sequence_onnx_bytes(f7_res, true, 0.90f32)
     assert f7_onnx.len() > 3072
 }
+
+test "arch: Pure-Blood vocab-expand (zero-shot subword embedding transfer) preserves base tokens & averages merges" {
+    let old_v = pulsenet.btok.BpeVocab.new_base("old")
+    let _ = old_v.add_merge(97u32, 98u32) // 256 = "ab"
+    let new_v = pulsenet.btok.BpeVocab.new_base("new")
+    let _ = new_v.add_merge(97u32, 98u32) // 256 = "ab" (exact match!)
+    let _ = new_v.add_merge(256u32, 99u32) // 257 = "abc" -> mean(embed[256], embed[99])!
+    let cfg = pulsenet.model.PulseConfig { vocab_size: old_v.vocab_size(), d_model: 16, n_layers: 1, n_heads: 4, d_ff: 32, seed: 77, bi_head: true }
+    let qm = pulsenet.model.PulseModel.new(cfg).quantize_ternary()
+    let (exp, exact_n, avg_n) = pulsenet.model.expand_vocab_ternary(qm, old_v, new_v)
+    assert exp.cfg.vocab_size == 258 && exp.cfg.bi_head == true && exact_n == 257 && avg_n == 1
+    // Base & exact-match token embeddings must be bit-exact
+    assert exp.embed[256 * 16] == qm.embed[256 * 16]
+    // Merged token 257 ("abc") must equal exact mean of old tokens 256 ("ab") and 99 ("c")
+    let expected_0 = (qm.embed[256 * 16] + qm.embed[99 * 16]) * 0.5f32
+    let diff = exp.embed[257 * 16] - expected_0
+    assert diff > -0.00001f32 && diff < 0.00001f32
+    let blob = pulsenet.model.serialize_pnet(exp)
+    let Some(res) = (try pulsenet.model.deserialize_pnet(blob.view_of())).ok() else { assert false; return }
+    assert res.cfg.vocab_size == 258 && res.cfg.bi_head == true
+}
