@@ -119,7 +119,7 @@ priv fn handle_health(srv: PulseServer) -> HttpResponse {
         .None => srv.qmodel.cfg.vocab_size
     }
     let out = std.bytes.Bytes.with_capacity(320)
-    out.push_str("{\"status\":\"ok\",\"engine\":\"pulsenet\",\"arch\":\"Bi-Head-Tri-LDS-v4-LoRA-TTT-1.58bit\",\"version\":\"1.6.2\",\"model\":")
+    out.push_str("{\"status\":\"ok\",\"engine\":\"pulsenet\",\"arch\":\"Bi-Head-Tri-LDS-v4-LoRA-TTT-1.58bit\",\"version\":\"1.7.1\",\"model\":")
     pulsenet.bitlinear.push_json_str(mut out, srv.model_label)
     out.push_str(",\"bi_head\":")
     if srv.qmodel.cfg.bi_head { out.push_str("true") } else { out.push_str("false") }
@@ -145,7 +145,7 @@ priv fn handle_stats(srv: PulseServer) -> HttpResponse {
     let pnet_bytes = pulsenet.model.serialize_pnet(srv.qmodel).len()
     let st_bytes = pulsenet.model.PulseState.new(srv.model.cfg).state_bytes()
     let out = std.bytes.Bytes.with_capacity(420)
-    out.push_str("{\"engine\":\"pulsenet\",\"arch\":\"Bi-Head Tri-LDS v4 (Householder -eig + LoRA-TTT .pstate v2 + 90/10 Mean+Max + Lossless INT8 ONNX + MRL)\",\"version\":\"1.6.2\",\"vocab_size\":")
+    out.push_str("{\"engine\":\"pulsenet\",\"arch\":\"Bi-Head Tri-LDS v4 (Householder -eig + LoRA-TTT .pstate v2 + 90/10 Mean+Max + Lossless INT8 ONNX + MRL)\",\"version\":\"1.7.1\",\"vocab_size\":")
     out.push_u64(srv.model.cfg.vocab_size)
     out.push_str(",\"d_model\":")
     out.push_u64(srv.model.cfg.d_model)
@@ -609,7 +609,7 @@ priv fn write_http_response(fd: std.os.Fd, resp: HttpResponse, keep_alive: bool)
     out.push_str(resp.content_type)
     out.push_str("\r\nContent-Length: ")
     out.push_u64(resp.body.len())
-    out.push_str("\r\nX-PulseNet-Version: 1.6.2")
+    out.push_str("\r\nX-PulseNet-Version: 1.7.1")
     if keep_alive {
         out.push_str("\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
     } else {
@@ -634,7 +634,7 @@ pub fn serve_http(
     defer std.sys.Net.close_quiet(move listener)
 
     let st_bytes = srv.live_state.state_bytes()
-    std.sys.Stdio.write_out("PulseNet v1.6.2 (Bi-Head Tri-LDS v4 + Householder -eig + LoRA-TTT + 90/10 Mean+Max + INT8 ONNX) Server on http://127.0.0.1:${port}\n")?
+    std.sys.Stdio.write_out("PulseNet v1.7.1 (Bi-Head Tri-LDS v4 + Full-Sequence ONNX Scan + Vocab Transfer + LoRA-TTT + 90/10 Mean+Max) Server on http://127.0.0.1:${port}\n")?
     std.sys.Stdio.write_out("  Neural Lab UI : http://127.0.0.1:${port}/ui\n")?
     std.sys.Stdio.write_out("  Active Model  : ${srv.model_label} (vocab=${srv.qmodel.cfg.vocab_size}, d=${srv.qmodel.cfg.d_model}, L=${srv.qmodel.cfg.n_layers}, H=${srv.qmodel.cfg.n_heads}, O(1) state=${st_bytes}B)\n")?
 
