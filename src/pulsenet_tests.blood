@@ -91,6 +91,14 @@ test "server: Neural Lab HTTP endpoints (/health, /stats, /v1/train, /v1/generat
         "{\"model\":\"pulse-embed\",\"input\":\"hello blood\"}",
     )
     assert oai_e.status == 200 && oai_e.body.contains("\"object\":\"embedding\"") && oai_e.body.contains("\"dimensions\":16")
+
+    let oai_eb = pulsenet.server.handle_request(
+        mut srv,
+        "POST",
+        "/v1/embeddings",
+        "{\"model\":\"pulse-embed\",\"input\":[\"alpha query\",\"beta passage\",\"gamma doc\"],\"dimensions\":8}",
+    )
+    assert oai_eb.status == 200 && oai_eb.body.contains("\"index\":0") && oai_eb.body.contains("\"index\":1") && oai_eb.body.contains("\"index\":2") && oai_eb.body.contains("\"dimensions\":8")
 }
 
 test "ffi: zero-Unsafe C-ABI exports match BitLinear ternary ops and BLAKE3 signing" {

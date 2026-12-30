@@ -119,7 +119,7 @@ priv fn handle_health(srv: PulseServer) -> HttpResponse {
         .None => srv.qmodel.cfg.vocab_size
     }
     let out = std.bytes.Bytes.with_capacity(320)
-    out.push_str("{\"status\":\"ok\",\"engine\":\"pulsenet\",\"arch\":\"Bi-Head-Tri-LDS-v4-LoRA-TTT-1.58bit\",\"version\":\"1.7.1\",\"model\":")
+    out.push_str("{\"status\":\"ok\",\"engine\":\"pulsenet\",\"arch\":\"Bi-Head-Tri-LDS-v4-LoRA-TTT-1.58bit\",\"version\":\"1.7.2\",\"model\":")
     pulsenet.bitlinear.push_json_str(mut out, srv.model_label)
     out.push_str(",\"bi_head\":")
     if srv.qmodel.cfg.bi_head { out.push_str("true") } else { out.push_str("false") }
@@ -145,7 +145,7 @@ priv fn handle_stats(srv: PulseServer) -> HttpResponse {
     let pnet_bytes = pulsenet.model.serialize_pnet(srv.qmodel).len()
     let st_bytes = pulsenet.model.PulseState.new(srv.model.cfg).state_bytes()
     let out = std.bytes.Bytes.with_capacity(420)
-    out.push_str("{\"engine\":\"pulsenet\",\"arch\":\"Bi-Head Tri-LDS v4 (Householder -eig + LoRA-TTT .pstate v2 + 90/10 Mean+Max + Lossless INT8 ONNX + MRL)\",\"version\":\"1.7.1\",\"vocab_size\":")
+    out.push_str("{\"engine\":\"pulsenet\",\"arch\":\"Bi-Head Tri-LDS v4 (Householder -eig + LoRA-TTT .pstate v2 + 90/10 Mean+Max + Lossless INT8 ONNX + MRL)\",\"version\":\"1.7.2\",\"vocab_size\":")
     out.push_u64(srv.model.cfg.vocab_size)
     out.push_str(",\"d_model\":")
     out.push_u64(srv.model.cfg.d_model)
@@ -452,61 +452,87 @@ priv fn handle_openai_chat(mut srv: PulseServer, body: str) -> HttpResponse {
 }
 
 /// OpenAI-compatible `POST /v1/embeddings` endpoint returning strictly unit-norm 1.58-bit semantic vectors
+/// OpenAI-compatible `POST /v1/embeddings` (and Ollama/VaultIR `POST /api/embed`) endpoint
+/// supporting BOTH single-string `"input":"..."` AND batched array `"input":["...","..."]`
 /// with Matryoshka Representation Learning (MRL) dynamic `dimensions` truncation (`128 / 256 / 384 / 512 / 768`)
 /// and zero KV cache — drop-in neural embedding server for `VaultIR`, Graph-RAG & Long-Term Memory!
 priv fn handle_openai_embeddings(srv: PulseServer, body: str) -> HttpResponse {
     let cur = std.json.Cursor.new(body)
-    let parsed: Option<(str, str, u64, bool, str)> = try {
-        let inp_txt = cur.str_or("input", "")?
+    let def_pool = if srv.qmodel.cfg.bi_head { "meanmax90" } else { "mean" }
+    let parsed: Option<(Vec<str>, str, u64, bool, str)> = try {
+        let inputs: Vec<str> = []
+        if cur.opt_field("input")? is .Some(iv) {
+            match iv.kind()? {
+                .Array => {
+                    let iter = iv
+                    while iter.next_elem()? is .Some(el) {
+                        inputs.push(el.as_str()?)
+                    }
+                }
+                _ => {
+                    inputs.push(iv.as_str()?)
+                }
+            }
+        }
         let model_req = cur.str_or("model", srv.model_label)?
         let req_dim = cur.u64_or("dimensions", 0)?
         let req_bidir = cur.bool_or("bidirectional", srv.bidir_embed)?
-        let def_pool = if srv.qmodel.cfg.bi_head { "meanmax90" } else { "mean" }
         let req_pool = cur.str_or("pooling", def_pool)?
-        Option<(str, str, u64, bool, str)>.Some((inp_txt, model_req, req_dim, req_bidir, req_pool))
+        Option<(Vec<str>, str, u64, bool, str)>.Some((inputs, model_req, req_dim, req_bidir, req_pool))
     } catch {
-        std.json.Bad { .. } => Option<(str, str, u64, bool, str)>.None
+        std.json.Bad { .. } => Option<(Vec<str>, str, u64, bool, str)>.None
     }
     let Some(inp) = parsed else {
-        return json_err(400, "Invalid embeddings JSON: expected {\"input\":\"...\",\"model\":\"pulse-embed\"}")
+        return json_err(400, "Invalid embeddings JSON: expected {\"input\":\"...\" or [\"...\"],\"model\":\"pulse-embed\"}")
     }
-    let pids = encode_text(srv, inp.0)
-    let full_vec = if inp.3 {
-        pulsenet.model.embed_tokens_bidirectional_ternary(srv.qmodel, pids)
-    } else if inp.4 == "meanmax90" {
-        pulsenet.model.embed_tokens_meanmax_ternary(srv.qmodel, pids, 0.90f32)
-    } else if inp.4 == "meanmax75" {
-        pulsenet.model.embed_tokens_meanmax_ternary(srv.qmodel, pids, 0.75f32)
-    } else {
-        pulsenet.model.embed_tokens_ternary(srv.qmodel, pids)
+    let items: Vec<str> = if inp.0.is_empty() { [""] } else { inp.0 }
+    let out_dim_final: u64 = 0
+    let total_toks: u64 = 0
+    let out = std.bytes.Bytes.with_capacity(items.len() * 1024 + 256)
+    out.push_str("{\"object\":\"list\",\"data\":[")
+    for idx in 0..items.len() {
+        if idx > 0 { out.push_byte(',') }
+        let pids = encode_text(srv, items[idx])
+        total_toks += pids.len()
+        let full_vec = if inp.3 {
+            pulsenet.model.embed_tokens_bidirectional_ternary(srv.qmodel, pids)
+        } else if inp.4 == "meanmax90" {
+            pulsenet.model.embed_tokens_meanmax_ternary(srv.qmodel, pids, 0.90f32)
+        } else if inp.4 == "meanmax75" {
+            pulsenet.model.embed_tokens_meanmax_ternary(srv.qmodel, pids, 0.75f32)
+        } else {
+            pulsenet.model.embed_tokens_ternary(srv.qmodel, pids)
+        }
+        let out_dim = if inp.2 > 0 && inp.2 < full_vec.len() { inp.2 } else { full_vec.len() }
+        out_dim_final = out_dim
+        let vec: Vec<f32> = Vec.with_capacity(out_dim)
+        let sq: f32 = 0.0f32
+        for i in 0..out_dim {
+            let v = full_vec[i]
+            vec.push(v)
+            sq += v * v
+        }
+        if out_dim < full_vec.len() && sq > 1e-12f32 {
+            let inv_n = pulsenet.bitlinear.safe_rsqrt(sq)
+            for i in 0..out_dim { vec[i] = vec[i] * inv_n }
+        }
+        out.push_str("{\"object\":\"embedding\",\"index\":")
+        out.push_u64(idx)
+        out.push_str(",\"embedding\":[")
+        for i in 0..vec.len() {
+            if i > 0 { out.push_byte(',') }
+            push_f32_3dp(mut out, vec[i])
+        }
+        out.push_str("]}")
     }
-    // Matryoshka dynamic truncation + L2 re-normalization when `"dimensions": D` is requested
-    let out_dim = if inp.2 > 0 && inp.2 < full_vec.len() { inp.2 } else { full_vec.len() }
-    let vec: Vec<f32> = Vec.with_capacity(out_dim)
-    let sq: f32 = 0.0f32
-    for i in 0..out_dim {
-        let v = full_vec[i]
-        vec.push(v)
-        sq += v * v
-    }
-    if out_dim < full_vec.len() && sq > 1e-12f32 {
-        let inv_n = pulsenet.bitlinear.safe_rsqrt(sq)
-        for i in 0..out_dim { vec[i] = vec[i] * inv_n }
-    }
-    let out = std.bytes.Bytes.with_capacity(vec.len() * 10 + 256)
-    out.push_str("{\"object\":\"list\",\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[")
-    for i in 0..vec.len() {
-        if i > 0 { out.push_byte(',') }
-        push_f32_3dp(mut out, vec[i])
-    }
-    out.push_str("]}],\"model\":")
+    out.push_str("],\"model\":")
     pulsenet.bitlinear.push_json_str(mut out, inp.1)
     out.push_str(",\"usage\":{\"prompt_tokens\":")
-    out.push_u64(pids.len())
+    out.push_u64(total_toks)
     out.push_str(",\"total_tokens\":")
-    out.push_u64(pids.len())
+    out.push_u64(total_toks)
     out.push_str("},\"dimensions\":")
-    out.push_u64(vec.len())
+    out.push_u64(out_dim_final)
     out.push_byte('}')
     json_ok(out.to_str() ?? "{}")
 }
@@ -610,7 +636,7 @@ priv fn write_http_response(fd: std.os.Fd, resp: HttpResponse, keep_alive: bool)
     out.push_str(resp.content_type)
     out.push_str("\r\nContent-Length: ")
     out.push_u64(resp.body.len())
-    out.push_str("\r\nX-PulseNet-Version: 1.7.1")
+    out.push_str("\r\nX-PulseNet-Version: 1.7.2")
     if keep_alive {
         out.push_str("\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
     } else {
@@ -635,7 +661,7 @@ pub fn serve_http(
     defer std.sys.Net.close_quiet(move listener)
 
     let st_bytes = srv.live_state.state_bytes()
-    std.sys.Stdio.write_out("PulseNet v1.7.1 (Bi-Head Tri-LDS v4 + Full-Sequence ONNX Scan + Vocab Transfer + LoRA-TTT + 90/10 Mean+Max) Server on http://127.0.0.1:${port}\n")?
+    std.sys.Stdio.write_out("PulseNet v1.7.2 (Bi-Head Tri-LDS v4 + Full-Sequence ONNX Scan + Batched MRL Embeddings + Vocab Transfer + LoRA-TTT) Server on http://127.0.0.1:${port}\n")?
     std.sys.Stdio.write_out("  Neural Lab UI : http://127.0.0.1:${port}/ui\n")?
     std.sys.Stdio.write_out("  Active Model  : ${srv.model_label} (vocab=${srv.qmodel.cfg.vocab_size}, d=${srv.qmodel.cfg.d_model}, L=${srv.qmodel.cfg.n_layers}, H=${srv.qmodel.cfg.n_heads}, O(1) state=${st_bytes}B)\n")?
 

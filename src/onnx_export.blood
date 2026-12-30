@@ -503,7 +503,7 @@ pub fn export_pnet_to_onnx_bytes_with_quant(qm: pulsenet.model.TernaryPulseModel
     let model = std.bytes.Bytes.with_capacity(128 + graph.len())
     push_field_varint(mut model, 1, 8) // ir_version = 8
     push_field_str(mut model, 2, "PulseNet-Blood")
-    push_field_str(mut model, 3, "1.7.1")
+    push_field_str(mut model, 3, "1.7.2")
     push_field_bytes(mut model, 7, graph)
     push_field_bytes(mut model, 8, opset)
     model
@@ -827,7 +827,7 @@ pub fn export_pnet_sequence_onnx_bytes(
     let model = std.bytes.Bytes.with_capacity(128 + graph.len())
     push_field_varint(mut model, 1, 8)
     push_field_str(mut model, 2, "PulseNet-Blood")
-    push_field_str(mut model, 3, "1.7.1")
+    push_field_str(mut model, 3, "1.7.2")
     push_field_bytes(mut model, 7, graph)
     push_field_bytes(mut model, 8, opset)
     model
@@ -873,7 +873,7 @@ pub fn build_onnx_config_json(qm: pulsenet.model.TernaryPulseModel, meta: OnnxCo
     let out = std.bytes.Bytes.with_capacity(640)
     out.push_str("{\n  \"model_type\": \"")
     out.push_str(mtype)
-    out.push_str("\",\n  \"exporter\": \"PulseNet-Blood 1.7.1\",\n  \"opset_version\": 17,\n  \"graph_mode\": \"")
+    out.push_str("\",\n  \"exporter\": \"PulseNet-Blood 1.7.2\",\n  \"opset_version\": 17,\n  \"graph_mode\": \"")
     if meta.seq_mode { out.push_str("sequence") } else { out.push_str("step") }
     out.push_str("\",\n  \"quantization\": \"")
     out.push_str(qstr)

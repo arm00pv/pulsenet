@@ -930,30 +930,58 @@ static size_t embed_text_vec(const PulseModel *m, const BtokVocab *btok, int has
  *   POST /v1/embeddings  (OpenAI-compatible + Matryoshka `dimensions`!)
  *   POST /api/embed      (Ollama/VaultIR-compatible alias!)
  * ========================================================================= */
-static int json_extract_str(const char *json, const char *key, char *out, size_t cap) {
+static int json_parse_string_at(const char **pp, char *out, size_t cap) {
+    const char *p = *pp;
+    if (*p != '"') return 0;
+    p++;
+    size_t w = 0;
+    while (*p && *p != '"') {
+        char ch;
+        if (*p == '\\' && p[1]) {
+            p++;
+            if (*p == 'n') ch = '\n';
+            else if (*p == 'r') ch = '\r';
+            else if (*p == 't') ch = '\t';
+            else ch = *p;
+            p++;
+        } else {
+            ch = *p++;
+        }
+        if (w + 1 < cap) out[w++] = ch;
+    }
+    if (*p == '"') p++;
+    out[w] = '\0';
+    *pp = p;
+    return 1;
+}
+
+/* Extracts either `"input":"str"` OR `"input":["str0","str1",...]` (up to max_items). */
+static int json_extract_inputs(const char *json, const char *key, char **items, size_t item_cap, int max_items) {
     char pat[64];
     snprintf(pat, sizeof(pat), "\"%s\"", key);
     const char *p = strstr(json, pat);
     if (!p) return 0;
     p += strlen(pat);
     while (*p == ' ' || *p == '\t' || *p == ':' || *p == '\r' || *p == '\n') p++;
-    if (*p != '"') return 0;
-    p++;
-    size_t w = 0;
-    while (*p && *p != '"' && w + 1 < cap) {
-        if (*p == '\\' && p[1]) {
-            p++;
-            if (*p == 'n') out[w++] = '\n';
-            else if (*p == 'r') out[w++] = '\r';
-            else if (*p == 't') out[w++] = '\t';
-            else out[w++] = *p;
-            p++;
-        } else {
-            out[w++] = *p++;
-        }
+    if (*p == '"') {
+        if (json_parse_string_at(&p, items[0], item_cap)) return 1;
+        return 0;
     }
-    out[w] = '\0';
-    return 1;
+    if (*p == '[') {
+        p++;
+        int count = 0;
+        while (*p && count < max_items) {
+            while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\r' || *p == '\n') p++;
+            if (*p == ']' || *p == '\0') break;
+            if (*p == '"') {
+                if (json_parse_string_at(&p, items[count], item_cap)) count++;
+            } else {
+                break;
+            }
+        }
+        return count;
+    }
+    return 0;
 }
 
 static uint32_t json_extract_u32(const char *json, const char *key, uint32_t def_val) {
@@ -1030,11 +1058,13 @@ static int run_http_server(
            model_path, m->vocab_size, m->d_model, m->n_layers, m->n_heads, state_n * sizeof(float));
     fflush(stdout);
 
-    const size_t REQ_CAP = 262144;
-    const size_t TXT_CAP = 65536;
-    const size_t RESP_CAP = 65536;
+    const size_t REQ_CAP = 524288;
+    const size_t ITEM_CAP = 16384;
+    const int MAX_BATCH = 64;
+    const size_t RESP_CAP = 1048576;
     char *req = (char *)malloc(REQ_CAP);
-    char *txt = (char *)malloc(TXT_CAP);
+    char **items = (char **)malloc((size_t)MAX_BATCH * sizeof(char *));
+    for (int bi = 0; bi < MAX_BATCH; bi++) items[bi] = (char *)malloc(ITEM_CAP);
     char *resp = (char *)malloc(RESP_CAP);
     float *vec = (float *)malloc((size_t)m->d_model * sizeof(float));
 
@@ -1070,7 +1100,7 @@ static int run_http_server(
             snprintf(
                 resp, RESP_CAP,
                 "{\"status\":\"ok\",\"engine\":\"pulsenet-edge\",\"arch\":\"Bi-Head-Tri-LDS-v4-Hybrid-1.58bit\","
-                "\"version\":\"1.2.1\",\"bi_head\":%s,\"householder\":%s,\"backend\":\"%s-%dT\",\"vocab_size\":%u,\"d_model\":%u,"
+                "\"version\":\"1.2.2\",\"bi_head\":%s,\"householder\":%s,\"backend\":\"%s-%dT\",\"vocab_size\":%u,\"d_model\":%u,"
                 "\"n_layers\":%u,\"n_heads\":%u,\"o1_state_bytes\":%zu,\"kv_cache_bytes\":0}",
                 m->bi_head ? "true" : "false", m->householder ? "true" : "false",
                 PULSENET_HAS_NEON ? "NEON" : (PULSENET_HAS_AVX2 ? "AVX2" : "SCALAR"), g_num_threads,
@@ -1079,7 +1109,8 @@ static int run_http_server(
         } else if (strcmp(method, "POST") == 0 &&
                    (strcmp(path, "/v1/embeddings") == 0 || strcmp(path, "/api/embed") == 0) &&
                    body_ptr) {
-            if (!json_extract_str(body_ptr, "input", txt, TXT_CAP)) txt[0] = '\0';
+            int n_items = json_extract_inputs(body_ptr, "input", items, ITEM_CAP, MAX_BATCH);
+            if (n_items <= 0) { items[0][0] = '\0'; n_items = 1; }
             uint32_t req_dim = json_extract_u32(body_ptr, "dimensions", 0);
             uint32_t out_dim = (req_dim > 0 && req_dim < m->d_model) ? req_dim : m->d_model;
             int req_bidir = bidir || (strstr(body_ptr, "\"bidirectional\":true") != NULL) || (strstr(body_ptr, "\"bidirectional\": true") != NULL);
@@ -1087,25 +1118,32 @@ static int run_http_server(
             if (strstr(body_ptr, "meanmax90") != NULL) pool_w = 0.90f;
             else if (strstr(body_ptr, "meanmax75") != NULL) pool_w = 0.75f;
             else if (strstr(body_ptr, "\"mean\"") != NULL) pool_w = 1.00f;
-            size_t ntok = embed_text_vec(m, btok, has_btok, txt, state, state_n, vec, scratch, req_bidir, pool_w);
-            if (out_dim < m->d_model) {
-                float sq = 0.0f;
-                for (uint32_t i = 0; i < out_dim; i++) sq += vec[i] * vec[i];
-                if (sq > 1e-12f) {
-                    float inv = 1.0f / sqrtf(sq);
-                    for (uint32_t i = 0; i < out_dim; i++) vec[i] *= inv;
+            size_t total_toks = 0;
+            size_t pos = (size_t)snprintf(resp, RESP_CAP, "{\"object\":\"list\",\"data\":[");
+            for (int bi = 0; bi < n_items && pos + 64 < RESP_CAP; bi++) {
+                size_t ntok = embed_text_vec(m, btok, has_btok, items[bi], state, state_n, vec, scratch, req_bidir, pool_w);
+                total_toks += ntok;
+                if (out_dim < m->d_model) {
+                    float sq = 0.0f;
+                    for (uint32_t i = 0; i < out_dim; i++) sq += vec[i] * vec[i];
+                    if (sq > 1e-12f) {
+                        float inv = 1.0f / sqrtf(sq);
+                        for (uint32_t i = 0; i < out_dim; i++) vec[i] *= inv;
+                    }
                 }
-            }
-            size_t pos = (size_t)snprintf(
-                resp, RESP_CAP,
-                "{\"object\":\"list\",\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[");
-            for (uint32_t i = 0; i < out_dim && pos + 32 < RESP_CAP; i++) {
-                pos += (size_t)snprintf(resp + pos, RESP_CAP - pos, "%s%.5f", i ? "," : "", vec[i]);
+                pos += (size_t)snprintf(
+                    resp + pos, RESP_CAP - pos,
+                    "%s{\"object\":\"embedding\",\"index\":%d,\"embedding\":[",
+                    bi ? "," : "", bi);
+                for (uint32_t i = 0; i < out_dim && pos + 32 < RESP_CAP; i++) {
+                    pos += (size_t)snprintf(resp + pos, RESP_CAP - pos, "%s%.5f", i ? "," : "", vec[i]);
+                }
+                pos += (size_t)snprintf(resp + pos, RESP_CAP - pos, "]}");
             }
             snprintf(
                 resp + pos, RESP_CAP - pos,
-                "]}],\"model\":\"pulse-embed-edge\",\"usage\":{\"prompt_tokens\":%zu,\"total_tokens\":%zu},\"dimensions\":%u}",
-                ntok, ntok, out_dim);
+                "],\"model\":\"pulse-embed-edge\",\"usage\":{\"prompt_tokens\":%zu,\"total_tokens\":%zu},\"dimensions\":%u}",
+                total_toks, total_toks, out_dim);
             send_http_json(cli, 200, "OK", resp);
         } else {
             send_http_json(cli, 404, "Not Found", "{\"error\":\"Unknown endpoint\"}");
@@ -1114,7 +1152,8 @@ static int run_http_server(
     }
     free(vec);
     free(resp);
-    free(txt);
+    for (int bi = 0; bi < MAX_BATCH; bi++) free(items[bi]);
+    free(items);
     free(req);
     sock_close(srv);
     return 0;
