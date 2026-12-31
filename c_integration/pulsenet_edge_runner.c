@@ -549,6 +549,21 @@ static inline uint32_t btok_lookup_pair(const BtokVocab *v, uint32_t l, uint32_t
 }
 
 static size_t encode_btok(const BtokVocab *v, const char *text, uint32_t *out_ids) {
+    if (strncmp(text, "#IDS:", 5) == 0) {
+        size_t out_n = 0;
+        const char *p = text + 5;
+        while (*p && out_n < 1024) {
+            while (*p == ' ' || *p == ',') p++;
+            if (!*p) break;
+            char *ep = NULL;
+            unsigned long val = strtoul(p, &ep, 10);
+            if (ep == p) break;
+            out_ids[out_n++] = (uint32_t)val;
+            p = ep;
+        }
+        if (out_n == 0) { out_ids[0] = 0; return 1; }
+        return out_n;
+    }
     size_t n = strlen(text);
     for (size_t i = 0; i < n; i++) out_ids[i] = (uint8_t)text[i];
     if (v->ht_keys == NULL || v->merge_count == 0) return n;
@@ -623,10 +638,24 @@ static int load_pnet(const char *path, PulseModel *m) {
     m->householder = ((flags & 1u) != 0u) ? 1 : 0;
     m->bi_head = ((flags & 2u) != 0u) ? 1 : 0;
     m->conv1d_io = ((flags & 4u) != 0u) ? 1 : 0;
+    int int8_embed = ((flags & 16u) != 0u) ? 1 : 0;
 
     size_t emb_n = (size_t)m->vocab_size * m->d_model;
     m->embed = (float *)malloc(emb_n * sizeof(float));
-    for (size_t i = 0; i < emb_n; i++) m->embed[i] = rd_f32(buf, &pos);
+    if (int8_embed) {
+        Int8Matrix qemb = rd_i8mat(buf, &pos);
+        for (uint32_t r = 0; r < qemb.rows && r < m->vocab_size; r++) {
+            float sc = qemb.row_scales[r];
+            size_t base = (size_t)r * m->d_model;
+            for (uint32_t c = 0; c < m->d_model; c++) {
+                m->embed[base + c] = (float)qemb.weights[base + c] * sc;
+            }
+        }
+        free(qemb.row_scales);
+        free(qemb.weights);
+    } else {
+        for (size_t i = 0; i < emb_n; i++) m->embed[i] = rd_f32(buf, &pos);
+    }
 
     m->layers = (TernaryLayer *)calloc(m->n_layers, sizeof(TernaryLayer));
     for (uint32_t l = 0; l < m->n_layers; l++) {
