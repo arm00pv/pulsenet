@@ -655,3 +655,19 @@ test "arch: Tri-LDS v5 (.pnet v4 flags=10) zero-shock identity & active ShortCon
     let shift_cos = pulsenet.model.cosine_similarity(e5_zero, e5_act)
     assert self_cos > 0.9999f32 && shift_cos < 0.995f32
 }
+
+test "arch: Per-row Int8 embedding table (.pnet v4 flags|16) shrinks file & preserves >0.999 end-to-end cosine" {
+    let cfg_fp = pulsenet.model.PulseConfig { vocab_size: 128, d_model: 32, n_layers: 2, n_heads: 4, d_ff: 64, seed: 303, bi_head: true, use_v5: true, int8_embed: false }
+    let q_fp = pulsenet.model.PulseModel.new(cfg_fp).quantize_ternary()
+    let b_fp = pulsenet.model.serialize_pnet(q_fp)
+    let cfg_i8 = pulsenet.model.PulseConfig { vocab_size: 128, d_model: 32, n_layers: 2, n_heads: 4, d_ff: 64, seed: 303, bi_head: true, use_v5: true, int8_embed: true }
+    let q_i8 = pulsenet.model.TernaryPulseModel { cfg: cfg_i8, embed: q_fp.embed.clone(), layers: q_fp.layers.clone(), lm_head: q_fp.lm_head.clone(), lm_bias: q_fp.lm_bias.clone(), q_pool: q_fp.q_pool.clone() }
+    let b_i8 = pulsenet.model.serialize_pnet(q_i8)
+    assert b_i8.len() < b_fp.len()
+    let Some(res_i8) = (try pulsenet.model.deserialize_pnet(b_i8.view_of())).ok() else { assert false; return }
+    assert res_i8.cfg.int8_embed && res_i8.cfg.bi_head && res_i8.cfg.use_v5
+    let seq: [u32; 6] = [5u32, 17u32, 42u32, 88u32, 101u32, 120u32]
+    let e_fp = pulsenet.model.embed_tokens_meanmax_ternary(q_fp, seq, 0.90f32)
+    let e_i8 = pulsenet.model.embed_tokens_meanmax_ternary(res_i8, seq, 0.90f32)
+    assert pulsenet.model.cosine_similarity(e_fp, e_i8) > 0.999f32
+}

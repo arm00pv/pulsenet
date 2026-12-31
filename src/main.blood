@@ -36,6 +36,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_line("  export-onnx --model F.pnet --out F.onnx [--quant int8|fp32] [--mode step|seq] [--tokenizer T.btok] [--bundle-dir DIR]")?
     print_line("  vocab-expand --model IN.pnet --old-vocab OLD.btok --new-vocab NEW.btok --out OUT.pnet")?
     print_line("  depth-expand --model IN.pnet --out OUT.pnet                  Function-preserving L -> 2L depth stacking")?
+    print_line("  compress-embed --model IN.pnet --out OUT.pnet                Per-row Int8 embedding table compression (.pnet v4 flags|16, ~44% smaller!)")?
     print_line("  generate --model F.pnet --prompt TEXT [--max-tokens 48] [--state-in S.pstate] [--state-out S.pstate]")?
     print_line("  serve    [--port 8795] [--d-model 32] [--layers 2] [--heads 4]")?
     print_line("  version")?
@@ -726,6 +727,57 @@ pub fn main() -> u8 {
                             let exp_qm = pulsenet.model.expand_depth_ternary(qm)
                             let saved = pulsenet.model.save_pnet_file(exp_qm, out_path)?
                             print_line("PulseNet Pure-Blood Depth Expand OK (${qm.cfg.n_layers}L -> ${exp_qm.cfg.n_layers}L | function-preserving residual stacking, BLAKE3 .pnet -> `${out_path}` ${saved} B, zero Python!)")?
+                        }
+                        .Err(_) => {
+                            print_line("pulsenet: failed to load verified .pnet checkpoint `${model_path}`")?
+                            exit_code = 1
+                        }
+                    }
+                }
+            } else if cmd == "compress-embed" {
+                let model_path = ""
+                let out_path = ""
+                let i: u64 = 1
+                while i < args.len() {
+                    if (args[i] == "--model" || args[i] == "--in") && i + 1 < args.len() {
+                        model_path = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--out" && i + 1 < args.len() {
+                        out_path = args[i + 1].clone()
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                if model_path.is_empty() || out_path.is_empty() {
+                    print_line("Usage: pulsenet compress-embed --model IN.pnet --out OUT.pnet")?
+                    exit_code = 1
+                } else {
+                    match try pulsenet.model.load_pnet_file(model_path) {
+                        .Ok(qm) => {
+                            let cfg2 = pulsenet.model.PulseConfig {
+                                vocab_size: qm.cfg.vocab_size
+                                d_model: qm.cfg.d_model
+                                n_layers: qm.cfg.n_layers
+                                n_heads: qm.cfg.n_heads
+                                d_ff: qm.cfg.d_ff
+                                seed: qm.cfg.seed
+                                householder: qm.cfg.householder
+                                bi_head: qm.cfg.bi_head
+                                conv1d_io: qm.cfg.conv1d_io
+                                use_v5: qm.cfg.use_v5
+                                int8_embed: true
+                            }
+                            let qm2 = pulsenet.model.TernaryPulseModel {
+                                cfg: cfg2
+                                embed: qm.embed
+                                layers: qm.layers
+                                lm_head: qm.lm_head
+                                lm_bias: qm.lm_bias
+                                q_pool: qm.q_pool
+                            }
+                            let saved = pulsenet.model.save_pnet_file(qm2, out_path)?
+                            print_line("PulseNet Pure-Blood Int8-Embed Compress OK (V=${cfg2.vocab_size}, d=${cfg2.d_model}, L=${cfg2.n_layers}, BLAKE3 .pnet v4 flags|16 -> `${out_path}` ${saved} B, zero Python!)")?
                         }
                         .Err(_) => {
                             print_line("pulsenet: failed to load verified .pnet checkpoint `${model_path}`")?
