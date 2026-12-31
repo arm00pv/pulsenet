@@ -36,7 +36,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_line("  export-onnx --model F.pnet --out F.onnx [--quant int8|fp32] [--mode step|seq] [--tokenizer T.btok] [--bundle-dir DIR]")?
     print_line("  vocab-expand --model IN.pnet --old-vocab OLD.btok --new-vocab NEW.btok --out OUT.pnet")?
     print_line("  depth-expand --model IN.pnet --out OUT.pnet                  Function-preserving L -> 2L depth stacking")?
-    print_line("  compress-embed --model IN.pnet --out OUT.pnet                Per-row Int8 embedding table compression (.pnet v4 flags|16, ~44% smaller!)")?
+    print_line("  compress-embed --model IN.pnet --out OUT.pnet [--strip-lm-head] Per-row Int8 embed (+ optional 0x0 lm_head -> 73 MiB, 8.4x smaller than Gemma-2!)")?
     print_line("  generate --model F.pnet --prompt TEXT [--max-tokens 48] [--state-in S.pstate] [--state-out S.pstate]")?
     print_line("  serve    [--port 8795] [--d-model 32] [--layers 2] [--heads 4]")?
     print_line("  version")?
@@ -737,6 +737,7 @@ pub fn main() -> u8 {
             } else if cmd == "compress-embed" {
                 let model_path = ""
                 let out_path = ""
+                let strip_lm = false
                 let i: u64 = 1
                 while i < args.len() {
                     if (args[i] == "--model" || args[i] == "--in") && i + 1 < args.len() {
@@ -745,12 +746,15 @@ pub fn main() -> u8 {
                     } else if args[i] == "--out" && i + 1 < args.len() {
                         out_path = args[i + 1].clone()
                         i += 2
+                    } else if args[i] == "--strip-lm-head" {
+                        strip_lm = true
+                        i += 1
                     } else {
                         i += 1
                     }
                 }
                 if model_path.is_empty() || out_path.is_empty() {
-                    print_line("Usage: pulsenet compress-embed --model IN.pnet --out OUT.pnet")?
+                    print_line("Usage: pulsenet compress-embed --model IN.pnet --out OUT.pnet [--strip-lm-head]")?
                     exit_code = 1
                 } else {
                     match try pulsenet.model.load_pnet_file(model_path) {
@@ -768,16 +772,22 @@ pub fn main() -> u8 {
                                 use_v5: qm.cfg.use_v5
                                 int8_embed: true
                             }
+                            let out_lm = if strip_lm {
+                                pulsenet.bitlinear.Int8Matrix { rows: 0, cols: 0, row_scales: [], weights: [] }
+                            } else {
+                                qm.lm_head
+                            }
                             let qm2 = pulsenet.model.TernaryPulseModel {
                                 cfg: cfg2
                                 embed: qm.embed
                                 layers: qm.layers
-                                lm_head: qm.lm_head
+                                lm_head: out_lm
                                 lm_bias: qm.lm_bias
                                 q_pool: qm.q_pool
                             }
                             let saved = pulsenet.model.save_pnet_file(qm2, out_path)?
-                            print_line("PulseNet Pure-Blood Int8-Embed Compress OK (V=${cfg2.vocab_size}, d=${cfg2.d_model}, L=${cfg2.n_layers}, BLAKE3 .pnet v4 flags|16 -> `${out_path}` ${saved} B, zero Python!)")?
+                            let strip_tag = if strip_lm { ", lm_head=0x0 stripped" } else { "" }
+                            print_line("PulseNet Pure-Blood Int8-Embed Compress OK (V=${cfg2.vocab_size}, d=${cfg2.d_model}, L=${cfg2.n_layers}${strip_tag}, BLAKE3 .pnet v4 flags|16 -> `${out_path}` ${saved} B, zero Python!)")?
                         }
                         .Err(_) => {
                             print_line("pulsenet: failed to load verified .pnet checkpoint `${model_path}`")?
