@@ -138,13 +138,15 @@ priv fn handle_health(srv: PulseServer) -> HttpResponse {
         .Some(v) => v.vocab_size()
         .None => srv.qmodel.cfg.vocab_size
     }
-    let out = std.bytes.Bytes.with_capacity(320)
-    out.push_str("{\"status\":\"ok\",\"engine\":\"pulsenet\",\"arch\":\"Bi-Head-Tri-LDS-v4-OmniFSQv2-1.58bit\",\"version\":\"1.8.0\",\"model\":")
+    let out = std.bytes.Bytes.with_capacity(340)
+    out.push_str("{\"status\":\"ok\",\"engine\":\"pulsenet\",\"arch\":\"Bi-Head-Tri-LDS-v5-OmniFSQv2-1.58bit\",\"version\":\"1.9.0\",\"model\":")
     pulsenet.bitlinear.push_json_str(mut out, srv.model_label)
     out.push_str(",\"bi_head\":")
     if srv.qmodel.cfg.bi_head { out.push_str("true") } else { out.push_str("false") }
     out.push_str(",\"householder\":")
     if srv.qmodel.cfg.householder { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"use_v5\":")
+    if srv.qmodel.cfg.use_v5 { out.push_str("true") } else { out.push_str("false") }
     out.push_str(",\"vocab_size\":")
     out.push_u64(v_sz)
     out.push_str(",\"d_model\":")
@@ -681,7 +683,7 @@ pub fn serve_http(
     defer std.sys.Net.close_quiet(move listener)
 
     let st_bytes = srv.live_state.state_bytes()
-    std.sys.Stdio.write_out("PulseNet v1.8.0 (Bi-Head Tri-LDS v4 + Pure-Blood Omni-FSQ v2 .pcodec + #IDS Multimodal + MRL + LoRA-TTT) Server on http://127.0.0.1:${port}\n")?
+    std.sys.Stdio.write_out("PulseNet v1.9.0 (Bi-Head Tri-LDS v5 ShortConv+4BandAttnPool + Pure-Blood Omni-FSQ v2 .pcodec + #IDS Multimodal + MRL + LoRA-TTT) Server on http://127.0.0.1:${port}\n")?
     std.sys.Stdio.write_out("  Neural Lab UI : http://127.0.0.1:${port}/ui\n")?
     std.sys.Stdio.write_out("  Active Model  : ${srv.model_label} (vocab=${srv.qmodel.cfg.vocab_size}, d=${srv.qmodel.cfg.d_model}, L=${srv.qmodel.cfg.n_layers}, H=${srv.qmodel.cfg.n_heads}, O(1) state=${st_bytes}B)\n")?
 

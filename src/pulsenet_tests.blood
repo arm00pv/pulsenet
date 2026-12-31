@@ -44,7 +44,7 @@ test "server: Neural Lab HTTP endpoints (/health, /stats, /v1/train, /v1/generat
     let cfg = pulsenet.model.PulseConfig { vocab_size: 128, d_model: 16, n_layers: 1, n_heads: 4, seed: 11 }
     let srv = pulsenet.server.PulseServer.new(cfg)
     let hbody = pulsenet.server.handle_request(mut srv, "GET", "/health", "").body
-    assert hbody.contains("Bi-Head-Tri-LDS-v4-LoRA-TTT-1.58bit") && hbody.contains("\"bi_head\":false")
+    assert hbody.contains("Bi-Head-Tri-LDS-v5-OmniFSQv2-1.58bit") && hbody.contains("\"bi_head\":false") && hbody.contains("\"use_v5\":false")
     assert pulsenet.server.handle_request(mut srv, "POST", "/v1/codec/bench", "").body.contains("\"rgb_compression\":\"192x\"")
     assert pulsenet.server.handle_request(mut srv, "GET", "/v1/state/info", "").body.contains("\"format\":\"PSTATE01\"")
     assert pulsenet.server.handle_request(mut srv, "POST", "/v1/state/reset", "").body.contains("\"reset\":true")
@@ -627,4 +627,31 @@ test "verify: property proof that Pure-Blood depth-expand (L -> 2L) preserves Bi
         let e2 = pulsenet.model.embed_tokens_meanmax_ternary(restored, seq, 0.90f32)
         pulsenet.model.cosine_similarity(e1, e2) > 0.9999f32
     }
+}
+
+test "arch: Tri-LDS v5 (.pnet v4 flags=10) zero-shock identity & active ShortConv + 4-band AttnPool roundtrip" {
+    let v4_cfg = pulsenet.model.PulseConfig { vocab_size: 32, d_model: 16, n_layers: 2, n_heads: 4, d_ff: 32, seed: 221, bi_head: true, use_v5: false }
+    let v5_cfg = pulsenet.model.PulseConfig { vocab_size: 32, d_model: 16, n_layers: 2, n_heads: 4, d_ff: 32, seed: 221, bi_head: true, use_v5: true }
+    let q4 = pulsenet.model.PulseModel.new(v4_cfg).quantize_ternary()
+    let q5 = pulsenet.model.PulseModel.new(v5_cfg).quantize_ternary()
+    let seq: [u32; 5] = [3u32, 11u32, 19u32, 7u32, 25u32]
+    // 1. Zero-shock identity proof: zero-init w_conv & q_pool must match v4 bit-for-bit (cos > 0.99999)
+    let e4 = pulsenet.model.embed_tokens_meanmax_ternary(q4, seq, 0.90f32)
+    let e5_zero = pulsenet.model.embed_tokens_meanmax_ternary(q5, seq, 0.90f32)
+    assert pulsenet.model.cosine_similarity(e4, e5_zero) > 0.99999f32
+    // 2. Active Tri-LDS v5 weights serialize/deserialize cleanly with BLAKE3 & shift embeddings smoothly
+    for j in 0..16 {
+        q5.layers[0].w_conv[j] = 0.35f32
+        q5.layers[0].w_conv[16 + j] = -0.20f32
+        q5.layers[0].w_conv[32 + j] = 0.40f32
+        q5.q_pool[j] = if (j % 2) == 0 { 1.5f32 } else { -1.5f32 }
+    }
+    let blob = pulsenet.model.serialize_pnet(q5)
+    let Some(res) = (try pulsenet.model.deserialize_pnet(blob.view_of())).ok() else { assert false; return }
+    assert res.cfg.bi_head && res.cfg.use_v5 && res.layers[0].w_conv.len() == 48 && res.q_pool.len() == 16
+    assert res.layers[0].w_conv[0] == 0.35f32 && res.q_pool[0] == 1.5f32
+    let e5_act = pulsenet.model.embed_tokens_meanmax_ternary(res, seq, 0.90f32)
+    let self_cos = pulsenet.model.cosine_similarity(e5_act, e5_act)
+    let shift_cos = pulsenet.model.cosine_similarity(e5_zero, e5_act)
+    assert self_cos > 0.9999f32 && shift_cos < 0.995f32
 }

@@ -41,6 +41,9 @@ pub struct PulseConfig {
     /// Input + Output fixed local n-gram `Conv1D` (`0.25*X[t-1] + 0.50*X[t] + 0.25*X[t+1]`, `.pnet v4` flags bit 2).
     /// Zero extra parameters; boosts biomedical/lexical token-boundary precision without per-layer over-smoothing!
     pub conv1d_io: bool = false
+    /// `Tri-LDS v5` (`.pnet v4` flags bit 3 = `8u`): Per-layer bidirectional `k=3` depthwise residual short-conv
+    /// (`y[t] = (1+w1)*x[t] + w0*x[t-1] + w2*x[t+1]`) + 4-band MRL-aligned `O(N)` learned attention pooling!
+    pub use_v5: bool = false
 }
 
 pub fn PulseConfig.head_dim(cfg: PulseConfig) -> u64 {
@@ -76,6 +79,8 @@ pub struct TernaryLayer {
     pub w_gate: pulsenet.bitlinear.TernaryMatrix
     pub w_up: pulsenet.bitlinear.TernaryMatrix
     pub w_down: pulsenet.bitlinear.TernaryMatrix
+    /// Optional `Tri-LDS v5` (`flags & 8u`) per-layer centered `k=3` depthwise short-conv weights (`[3 * d]` FP32).
+    pub w_conv: Vec<f32> = []
 }
 
 /// Fixed O(1) Multi-Head Recurrent Fast-Weight State (`n_layers * n_heads * hd * hd` floats — 0 KV cache!)
@@ -118,6 +123,8 @@ pub struct TernaryPulseModel {
     pub layers: Vec<TernaryLayer>
     pub lm_head: pulsenet.bitlinear.Int8Matrix
     pub lm_bias: Vec<f32>
+    /// Optional `Tri-LDS v5` (`flags & 8u`) 4-band MRL-aligned `O(N)` learned attention pooling query (`[d]` FP32).
+    pub q_pool: Vec<f32> = []
 }
 
 @derive(Copy, Eq, Show)
@@ -287,6 +294,7 @@ pub fn PulseModel.quantize_ternary(m: PulseModel) -> TernaryPulseModel {
             w_gate: pulsenet.bitlinear.quantize_absmean_ternary(lay.w_gate, dff, d)
             w_up: pulsenet.bitlinear.quantize_absmean_ternary(lay.w_up, dff, d)
             w_down: pulsenet.bitlinear.quantize_absmean_ternary(lay.w_down, d, dff)
+            w_conv: if m.cfg.use_v5 { make_zeros(3 * d) } else { [] }
         })
     }
     let q_lm = pulsenet.bitlinear.quantize_int8_per_row(m.lm_head, v, d)
@@ -296,6 +304,7 @@ pub fn PulseModel.quantize_ternary(m: PulseModel) -> TernaryPulseModel {
         layers: tlayers
         lm_head: q_lm
         lm_bias: m.lm_bias.clone()
+        q_pool: if m.cfg.use_v5 { make_zeros(d) } else { [] }
     }
 }
 
@@ -584,13 +593,35 @@ priv fn forward_sequence_bihead_ternary(qm: TernaryPulseModel, tokens: [u32]) ->
         let as_raw: Vec<Vec<f32>> = Vec.with_capacity(n)
         let bs_raw: Vec<Vec<f32>> = Vec.with_capacity(n)
         let read_ys: Vec<Vec<f32>> = Vec.with_capacity(n)
+        let xns: Vec<Vec<f32>> = Vec.with_capacity(n)
         for t in 0..n {
-            let xn = pulsenet.bitlinear.rmsnorm(seq_h[t])
-            ks.push(pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec(lay.w_k, xn)))
-            vs.push(pulsenet.bitlinear.bitlinear_matvec(lay.w_v, xn))
-            qs.push(pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec(lay.w_q, xn)))
-            as_raw.push(pulsenet.bitlinear.bitlinear_matvec(lay.w_alpha, xn))
-            bs_raw.push(pulsenet.bitlinear.bitlinear_matvec(lay.w_beta, xn))
+            xns.push(pulsenet.bitlinear.rmsnorm(seq_h[t]))
+        }
+        let xcs: Vec<Vec<f32>> = if qm.cfg.use_v5 && lay.w_conv.len() == 3 * d {
+            let conv_out: Vec<Vec<f32>> = Vec.with_capacity(n)
+            let d2 = 2 * d
+            for t in 0..n {
+                let row: Vec<f32> = Vec.with_capacity(d)
+                let cur = xns[t]
+                for j in 0..d {
+                    let v = (1.0f32 + lay.w_conv[d + j]) * cur[j]
+                    if t > 0 { v += lay.w_conv[j] * xns[t - 1][j] }
+                    if t + 1 < n { v += lay.w_conv[d2 + j] * xns[t + 1][j] }
+                    row.push(v)
+                }
+                conv_out.push(row)
+            }
+            conv_out
+        } else {
+            xns
+        }
+        for t in 0..n {
+            let xc = xcs[t]
+            ks.push(pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec(lay.w_k, xc)))
+            vs.push(pulsenet.bitlinear.bitlinear_matvec(lay.w_v, xc))
+            qs.push(pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec(lay.w_q, xc)))
+            as_raw.push(pulsenet.bitlinear.bitlinear_matvec(lay.w_alpha, xc))
+            bs_raw.push(pulsenet.bitlinear.bitlinear_matvec(lay.w_beta, xc))
             read_ys.push(make_zeros(d))
         }
 
@@ -670,6 +701,69 @@ priv fn forward_sequence_bihead_ternary(qm: TernaryPulseModel, tokens: [u32]) ->
     out
 }
 
+/// Exact `Tri-LDS v5` 4-Band MRL-Aligned `O(N)` Learned Attention + Max Pooling (bit-exact with `BloodHIP` GPU `k_attn_pool_l2_fwd_eval`!).
+/// Bands: `[0..128)`, `[128..256)`, `[256..512)`, `[512..768)` -> exact Matryoshka slice invariance!
+priv fn pool_v5_attn_meanmax(h_seq: [Vec<f32>], q_pool: [f32], d: u64, mean_weight: f32) -> Vec<f32> {
+    let n = h_seq.len()
+    let out = make_zeros(d)
+    if n == 0 { return out }
+    let blo: [u64; 4] = [0, 128, 256, 512]
+    let bhi: [u64; 4] = [128, 256, 512, 768]
+    let isq: [f32; 4] = [0.0883883476f32, 0.0883883476f32, 0.0625f32, 0.0625f32]
+    let alphas: Vec<Vec<f32>> = Vec.with_capacity(4)
+    for k in 0..4 {
+        let lo = blo[k]
+        let hi = if bhi[k] <= d { bhi[k] } else { d }
+        let a_row: Vec<f32> = Vec.with_capacity(n)
+        if lo >= hi {
+            let inv_n = 1.0f32 / n.to_f32()
+            for _ in 0..n { a_row.push(inv_n) }
+            alphas.push(a_row)
+        } else {
+            let logits: Vec<f32> = Vec.with_capacity(n)
+            let mx: f32 = -1e30f32
+            for t in 0..n {
+                let acc: f32 = 0.0f32
+                let ht = h_seq[t]
+                for j in lo..hi { acc += ht[j] * q_pool[j] }
+                let lv = acc * isq[k]
+                if lv > mx { mx = lv }
+                logits.push(lv)
+            }
+            let sum_e: f32 = 0.0f32
+            for t in 0..n {
+                let ev = pulsenet.bitlinear.safe_exp(logits[t] - mx)
+                a_row.push(ev)
+                sum_e += ev
+            }
+            let inv_s = 1.0f32 / (sum_e + 1e-12f32)
+            for t in 0..n { a_row[t] = a_row[t] * inv_s }
+            alphas.push(a_row)
+        }
+    }
+    let mw = if mean_weight < 0.0f32 { 0.0f32 } else if mean_weight > 1.0f32 { 1.0f32 } else { mean_weight }
+    let xw = 1.0f32 - mw
+    let sq: f32 = 0.0f32
+    for j in 0..d {
+        let k: u64 = if j < 128 { 0 } else if j < 256 { 1 } else if j < 512 { 2 } else { 3 }
+        let ak = alphas[k]
+        let acc: f32 = 0.0f32
+        let mx: f32 = -1e30f32
+        for t in 0..n {
+            let v = h_seq[t][j]
+            acc += ak[t] * v
+            if v > mx { mx = v }
+        }
+        let val = mw * acc + xw * mx
+        out[j] = val
+        sq += val * val
+    }
+    if sq <= 1e-12f32 { return out }
+    let inv_norm = pulsenet.bitlinear.safe_rsqrt(sq + 1e-8f32)
+    for j in 0..d { out[j] = out[j] * inv_norm }
+    out
+}
+
 /// Compute a unit-normalized `d_model`-dimensional semantic embedding for `tokens` using mean-pooled 1.58-bit Tri-LDS hidden states (O(1) RAM, zero KV cache!).
 pub fn embed_tokens_ternary(qm: TernaryPulseModel, tokens: [u32]) -> Vec<f32> {
     let d = qm.cfg.d_model
@@ -677,8 +771,11 @@ pub fn embed_tokens_ternary(qm: TernaryPulseModel, tokens: [u32]) -> Vec<f32> {
     if tokens.is_empty() {
         return acc
     }
-    if qm.cfg.bi_head || qm.cfg.conv1d_io {
+    if qm.cfg.bi_head || qm.cfg.conv1d_io || qm.cfg.use_v5 {
         let h_seq = forward_sequence_bihead_ternary(qm, tokens)
+        if qm.cfg.use_v5 && qm.q_pool.len() == d {
+            return pool_v5_attn_meanmax(h_seq, qm.q_pool, d, 1.0f32)
+        }
         for t in 0..h_seq.len() {
             for j in 0..d { acc[j] = acc[j] + h_seq[t][j] }
         }
@@ -719,8 +816,11 @@ pub fn embed_tokens_meanmax_ternary(qm: TernaryPulseModel, tokens: [u32], mean_w
     }
     let max_acc: Vec<f32> = Vec.with_capacity(d)
     for _ in 0..d { max_acc.push(-1e30f32) }
-    if qm.cfg.bi_head || qm.cfg.conv1d_io {
+    if qm.cfg.bi_head || qm.cfg.conv1d_io || qm.cfg.use_v5 {
         let h_seq = forward_sequence_bihead_ternary(qm, tokens)
+        if qm.cfg.use_v5 && qm.q_pool.len() == d {
+            return pool_v5_attn_meanmax(h_seq, qm.q_pool, d, mean_weight)
+        }
         for t in 0..h_seq.len() {
             for j in 0..d {
                 let v = h_seq[t][j]
@@ -1350,7 +1450,7 @@ priv fn read_i8mat(raw: [u8], mut pos: u64, limit: u64) -> pulsenet.bitlinear.In
 pub fn serialize_pnet(qm: TernaryPulseModel) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(4096)
     out.push_bytes(b"PNET")
-    let ver: u32 = if qm.cfg.householder || qm.cfg.bi_head || qm.cfg.conv1d_io { 4 } else { 3 }
+    let ver: u32 = if qm.cfg.householder || qm.cfg.bi_head || qm.cfg.conv1d_io || qm.cfg.use_v5 { 4 } else { 3 }
     out.push_u32_le(ver)
     out.push_u32_le(qm.cfg.vocab_size.to_u32())
     out.push_u32_le(qm.cfg.d_model.to_u32())
@@ -1362,6 +1462,7 @@ pub fn serialize_pnet(qm: TernaryPulseModel) -> std.bytes.Bytes {
         let flags: u32 = (if qm.cfg.householder { 1u32 } else { 0u32 })
             | (if qm.cfg.bi_head { 2u32 } else { 0u32 })
             | (if qm.cfg.conv1d_io { 4u32 } else { 0u32 })
+            | (if qm.cfg.use_v5 { 8u32 } else { 0u32 })
         out.push_u32_le(flags)
     }
     for i in 0..qm.embed.len() { push_f32_le(mut out, qm.embed[i]) }
@@ -1377,6 +1478,20 @@ pub fn serialize_pnet(qm: TernaryPulseModel) -> std.bytes.Bytes {
             write_tmat(mut out, lay.w_gate)
             write_tmat(mut out, lay.w_up)
             write_tmat(mut out, lay.w_down)
+        }
+    }
+    if qm.cfg.use_v5 {
+        let c_len = 3 * qm.cfg.d_model
+        for li in 0..qm.layers.len() {
+            let wc = qm.layers[li].w_conv
+            for i in 0..c_len {
+                let v = if i < wc.len() { wc[i] } else { 0.0f32 }
+                push_f32_le(mut out, v)
+            }
+        }
+        for i in 0..qm.cfg.d_model {
+            let v = if i < qm.q_pool.len() { qm.q_pool[i] } else { 0.0f32 }
+            push_f32_le(mut out, v)
         }
     }
     write_i8mat(mut out, qm.lm_head)
@@ -1408,6 +1523,7 @@ pub fn deserialize_pnet(raw: [u8]) -> TernaryPulseModel fails { PnetError } {
             householder: (flags & 1u32) != 0u32
             bi_head: (flags & 2u32) != 0u32
             conv1d_io: (flags & 4u32) != 0u32
+            use_v5: (flags & 8u32) != 0u32
         }
     } else if ver == 3 {
         PulseConfig {
@@ -1451,17 +1567,38 @@ pub fn deserialize_pnet(raw: [u8]) -> TernaryPulseModel fails { PnetError } {
             let w_gate = read_tmat(raw, mut pos, payload_len)?
             let w_up = read_tmat(raw, mut pos, payload_len)?
             let w_down = read_tmat(raw, mut pos, payload_len)?
-            layers.push(TernaryLayer { d: cfg.d_model, d_ff: cfg.d_ff, w_k, w_v, w_q, w_alpha, w_beta, w_out, w_gate, w_up, w_down })
+            layers.push(TernaryLayer { d: cfg.d_model, d_ff: cfg.d_ff, w_k, w_v, w_q, w_alpha, w_beta, w_out, w_gate, w_up, w_down, w_conv: [] })
         } else {
             layers.push(TernaryLayer {
                 d: cfg.d_model, d_ff: 0, w_k, w_v, w_q, w_alpha, w_beta, w_out
                 w_gate: pulsenet.bitlinear.TernaryMatrix { rows: 0, cols: 0, scale: 0.0f32, packed: [] }
                 w_up: pulsenet.bitlinear.TernaryMatrix { rows: 0, cols: 0, scale: 0.0f32, packed: [] }
                 w_down: pulsenet.bitlinear.TernaryMatrix { rows: 0, cols: 0, scale: 0.0f32, packed: [] }
+                w_conv: []
             })
         }
     }
     let _ = empty_tmat
+    let q_pool: Vec<f32> = []
+    if cfg.use_v5 {
+        let c_len = 3 * cfg.d_model
+        let v5_bytes = (cfg.n_layers * c_len + cfg.d_model) * 4
+        if pos + v5_bytes > payload_len { fail PnetError.Truncated }
+        for li in 0..cfg.n_layers {
+            let wc: Vec<f32> = Vec.with_capacity(c_len)
+            for _ in 0..c_len {
+                wc.push(read_f32_le(raw, pos))
+                pos += 4
+            }
+            layers[li].w_conv = wc
+        }
+        let qp: Vec<f32> = Vec.with_capacity(cfg.d_model)
+        for _ in 0..cfg.d_model {
+            qp.push(read_f32_le(raw, pos))
+            pos += 4
+        }
+        q_pool = qp
+    }
     let lm_head = read_i8mat(raw, mut pos, payload_len)?
     if pos + cfg.vocab_size * 4 > payload_len { fail PnetError.Truncated }
     let lm_bias: Vec<f32> = Vec.with_capacity(cfg.vocab_size)
@@ -1469,7 +1606,7 @@ pub fn deserialize_pnet(raw: [u8]) -> TernaryPulseModel fails { PnetError } {
         lm_bias.push(read_f32_le(raw, pos))
         pos += 4
     }
-    TernaryPulseModel { cfg, embed, layers, lm_head, lm_bias }
+    TernaryPulseModel { cfg, embed, layers, lm_head, lm_bias, q_pool }
 }
 
 pub fn save_pnet_file(qm: TernaryPulseModel, path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -1675,6 +1812,7 @@ pub fn expand_vocab_ternary(
         householder: qm.cfg.householder
         bi_head: qm.cfg.bi_head
         conv1d_io: qm.cfg.conv1d_io
+        use_v5: qm.cfg.use_v5
     }
     let expanded = TernaryPulseModel {
         cfg: new_cfg
@@ -1682,6 +1820,7 @@ pub fn expand_vocab_ternary(
         layers: qm.layers.clone()
         lm_head: pulsenet.bitlinear.Int8Matrix { rows: new_v, cols: d, row_scales: new_lm_scales, weights: new_lm_w }
         lm_bias: new_lm_bias
+        q_pool: qm.q_pool.clone()
     }
     (expanded, exact_hits, avg_hits)
 }
@@ -1719,6 +1858,7 @@ pub fn expand_depth_ternary(qm: TernaryPulseModel) -> TernaryPulseModel {
             w_gate: src.w_gate.clone()
             w_up: src.w_up.clone()
             w_down: w_down_id
+            w_conv: if qm.cfg.use_v5 { make_zeros(3 * src.d) } else { [] }
         })
     }
     let new_cfg = PulseConfig {
@@ -1731,6 +1871,7 @@ pub fn expand_depth_ternary(qm: TernaryPulseModel) -> TernaryPulseModel {
         householder: qm.cfg.householder
         bi_head: qm.cfg.bi_head
         conv1d_io: qm.cfg.conv1d_io
+        use_v5: qm.cfg.use_v5
     }
     TernaryPulseModel {
         cfg: new_cfg
@@ -1738,5 +1879,6 @@ pub fn expand_depth_ternary(qm: TernaryPulseModel) -> TernaryPulseModel {
         layers: new_layers
         lm_head: qm.lm_head.clone()
         lm_bias: qm.lm_bias.clone()
+        q_pool: qm.q_pool.clone()
     }
 }
