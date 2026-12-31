@@ -59,7 +59,27 @@ pub fn PulseServer.from_pnet(
     }
 }
 
+priv fn parse_pretokenized_ids(text: str, vocab_limit: u64) -> Option<Vec<u32>> {
+    if !text.starts_with("#IDS:") { return .None }
+    let body: view str = text[5..text.len()]
+    let parts = body.to_owned().split(",")
+    let ids: Vec<u32> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() {
+        let tok_s = parts[i].trim()
+        if !tok_s.is_empty() {
+            let v = std.num.parse_u64(tok_s) ?? 0
+            let safe_v = if v < vocab_limit { v } else { 0 }
+            ids.push(safe_v.to_u32())
+        }
+    }
+    if ids.is_empty() { ids.push(0u32) }
+    .Some(ids)
+}
+
 priv fn encode_text(srv: PulseServer, text: str) -> Vec<u32> {
+    if parse_pretokenized_ids(text, srv.qmodel.cfg.vocab_size) is .Some(pre_ids) {
+        return pre_ids
+    }
     match srv.vocab {
         .Some(v) => pulsenet.btok.encode_bpe(v, text)
         .None => pulsenet.model.bytes_to_ids(text)
@@ -119,7 +139,7 @@ priv fn handle_health(srv: PulseServer) -> HttpResponse {
         .None => srv.qmodel.cfg.vocab_size
     }
     let out = std.bytes.Bytes.with_capacity(320)
-    out.push_str("{\"status\":\"ok\",\"engine\":\"pulsenet\",\"arch\":\"Bi-Head-Tri-LDS-v4-LoRA-TTT-1.58bit\",\"version\":\"1.7.3\",\"model\":")
+    out.push_str("{\"status\":\"ok\",\"engine\":\"pulsenet\",\"arch\":\"Bi-Head-Tri-LDS-v4-OmniFSQv2-1.58bit\",\"version\":\"1.8.0\",\"model\":")
     pulsenet.bitlinear.push_json_str(mut out, srv.model_label)
     out.push_str(",\"bi_head\":")
     if srv.qmodel.cfg.bi_head { out.push_str("true") } else { out.push_str("false") }
@@ -661,7 +681,7 @@ pub fn serve_http(
     defer std.sys.Net.close_quiet(move listener)
 
     let st_bytes = srv.live_state.state_bytes()
-    std.sys.Stdio.write_out("PulseNet v1.7.3 (Bi-Head Tri-LDS v4 + depth-expand L->2L + Full-Sequence ONNX Scan + Batched MRL + Vocab Transfer + LoRA-TTT) Server on http://127.0.0.1:${port}\n")?
+    std.sys.Stdio.write_out("PulseNet v1.8.0 (Bi-Head Tri-LDS v4 + Pure-Blood Omni-FSQ v2 .pcodec + #IDS Multimodal + MRL + LoRA-TTT) Server on http://127.0.0.1:${port}\n")?
     std.sys.Stdio.write_out("  Neural Lab UI : http://127.0.0.1:${port}/ui\n")?
     std.sys.Stdio.write_out("  Active Model  : ${srv.model_label} (vocab=${srv.qmodel.cfg.vocab_size}, d=${srv.qmodel.cfg.d_model}, L=${srv.qmodel.cfg.n_layers}, H=${srv.qmodel.cfg.n_heads}, O(1) state=${st_bytes}B)\n")?
 

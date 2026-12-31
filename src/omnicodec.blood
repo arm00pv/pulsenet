@@ -1,0 +1,760 @@
+namespace pulsenet.omnicodec
+
+// Pure-Blood Zero-Dependency Omni-FSQ v2 Neural Edge Codec Engine (`.pcodec v2` / `PCODEC02`).
+// Executes our BN-folded Int8 ResNet34-FPN Vision (128x128 RGB -> 64 codes = 80 B)
+// and ResNet18-FPN Audio (16kHz WAV -> 64x192 3-ch LogMel -> 48 codes = 60 B) encoders
+// natively in 100% Pure Blood (zero Python, zero PyTorch, zero external C libraries!),
+// verified with BLAKE3-256 and emitting `#IDS:32768..34815` streams directly for `PulseNet :8796`!
+
+pub enum OmniCodecError {
+    BadMagic
+    Truncated
+    ChecksumMismatch
+    BadFormat
+    Io(std.sys.IoError)
+}
+
+pub struct Conv2dInt8 {
+    pub oc: u64
+    pub ic: u64
+    pub kh: u64
+    pub kw: u64
+    pub stride: u64
+    pub pad: u64
+    pub scales: Vec<f32>
+    pub bias: Vec<f32>
+    pub weights: Vec<i8>
+}
+
+pub struct OmniResNetFsq {
+    pub modality: u32       // 1 = Vision (ResNet34-FPN), 2 = Audio (ResNet18-FPN)
+    pub tok_offset: u32     // 32768 Vision, 33792 Audio
+    pub levels: [u32; 4]    // [8, 8, 4, 4] = 1,024 codes
+    pub num_blocks: [u64; 4]
+    pub layers: Vec<Conv2dInt8>
+}
+
+pub struct Tensor3D {
+    pub c: u64
+    pub h: u64
+    pub w: u64
+    pub data: Vec<f32>
+}
+
+priv fn read_u32_le(v: [u8], pos: u64) -> u32 {
+    v[pos].to_u32()
+        | (v[pos + 1].to_u32() << 8)
+        | (v[pos + 2].to_u32() << 16)
+        | (v[pos + 3].to_u32() << 24)
+}
+
+priv fn read_u16_le(v: [u8], pos: u64) -> u32 {
+    v[pos].to_u32() | (v[pos + 1].to_u32() << 8)
+}
+
+priv fn read_i16_le(v: [u8], pos: u64) -> i32 {
+    let u = read_u16_le(v, pos).to_i32()
+    if u >= 32768 { u - 65536 } else { u }
+}
+
+priv fn read_f32_le(v: [u8], pos: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(v, pos))
+}
+
+/// Load & BLAKE3-256 verify a `.pcodec v2` (`PCODEC02`) BN-folded Int8 ResNet-FPN codec file.
+pub fn load_pcodec_v2(path: str) -> OmniResNetFsq needs { std.sys.Fs } fails { OmniCodecError } {
+    let raw = std.sys.Fs.read(path) catch {
+        e => fail OmniCodecError.Io(e)
+    }
+    if raw.len() < 88 { fail OmniCodecError.Truncated }
+    if raw[0] != 'P' || raw[1] != 'C' || raw[2] != 'O' || raw[3] != 'D'
+        || raw[4] != 'E' || raw[5] != 'C' || raw[6] != '0' || raw[7] != '2' {
+        fail OmniCodecError.BadMagic
+    }
+    let payload_len = raw.len() - 32
+    let expected = std.hash.blake3(raw[0..payload_len])
+    for i in 0..32 {
+        if raw[payload_len + i] != expected[i] { fail OmniCodecError.ChecksumMismatch }
+    }
+    let modality = read_u32_le(raw, 8)
+    let tok_offset = read_u32_le(raw, 12)
+    let levels: [u32; 4] = [
+        read_u32_le(raw, 16),
+        read_u32_le(raw, 20),
+        read_u32_le(raw, 24),
+        read_u32_le(raw, 28),
+    ]
+    let num_blocks: [u64; 4] = [
+        read_u32_le(raw, 32).to_u64(),
+        read_u32_le(raw, 36).to_u64(),
+        read_u32_le(raw, 40).to_u64(),
+        read_u32_le(raw, 44).to_u64(),
+    ]
+    let _weight_mode = read_u32_le(raw, 48)
+    let n_layers = read_u32_le(raw, 52).to_u64()
+    let pos: u64 = 56
+    let layers: Vec<Conv2dInt8> = Vec.with_capacity(n_layers)
+
+    for _li in 0..n_layers {
+        if pos + 24 > payload_len { fail OmniCodecError.Truncated }
+        let oc = read_u32_le(raw, pos).to_u64()
+        let ic = read_u32_le(raw, pos + 4).to_u64()
+        let kh = read_u32_le(raw, pos + 8).to_u64()
+        let kw = read_u32_le(raw, pos + 12).to_u64()
+        let stride = read_u32_le(raw, pos + 16).to_u64()
+        let pad = read_u32_le(raw, pos + 20).to_u64()
+        pos += 24
+        let n_w = oc * ic * kh * kw
+        if pos + oc * 8 + n_w > payload_len { fail OmniCodecError.Truncated }
+        let scales: Vec<f32> = Vec.with_capacity(oc)
+        for _ in 0..oc { scales.push(read_f32_le(raw, pos)); pos += 4 }
+        let bias: Vec<f32> = Vec.with_capacity(oc)
+        for _ in 0..oc { bias.push(read_f32_le(raw, pos)); pos += 4 }
+        let weights: Vec<i8> = Vec.with_capacity(n_w)
+        for _ in 0..n_w {
+            let b = raw[pos].to_i64()
+            let sv: i8 = if b >= 128 { (b - 256).to_i8() } else { b.to_i8() }
+            weights.push(sv)
+            pos += 1
+        }
+        layers.push(Conv2dInt8 { oc, ic, kh, kw, stride, pad, scales, bias, weights })
+    }
+    OmniResNetFsq { modality, tok_offset, levels, num_blocks, layers }
+}
+
+// =========================================================================
+// 1. PURE-BLOOD TENSOR OPS (Conv2d Int8, ReLU, SiLU, MaxPool2d, Bilinear2x)
+// =========================================================================
+
+priv fn conv2d_i8(inp: Tensor3D, layer: Conv2dInt8, act: u32) -> Tensor3D {
+    // act: 0 = none, 1 = ReLU, 2 = SiLU
+    let ih = inp.h
+    let iw = inp.w
+    let ic = layer.ic
+    let oc = layer.oc
+    let kh = layer.kh
+    let kw = layer.kw
+    let st = layer.stride
+    let pd = layer.pad
+    let oh = (ih + 2 * pd - kh) / st + 1
+    let ow = (iw + 2 * pd - kw) / st + 1
+    let o_hw = oh * ow
+    let i_hw = ih * iw
+    let out: Vec<f32> = Vec.with_capacity(oc * o_hw)
+
+    if kh == 1 && kw == 1 && pd == 0 && st == 1 {
+        // Fast path for 1x1 convolutions (FPN proj + residual downsamples)
+        for c_out in 0..oc {
+            let sc = layer.scales[c_out]
+            let bs = layer.bias[c_out]
+            let w_base = c_out * ic
+            for sp in 0..o_hw {
+                let acc: f32 = 0.0f32
+                for c_in in 0..ic {
+                    acc += inp.data[c_in * i_hw + sp] * layer.weights[w_base + c_in].to_f32()
+                }
+                let v = acc * sc + bs
+                let av = if act == 1 {
+                    if v > 0.0f32 { v } else { 0.0f32 }
+                } else if act == 2 {
+                    v * pulsenet.bitlinear.sigmoid(v)
+                } else { v }
+                out.push(av)
+            }
+        }
+        return Tensor3D { c: oc, h: oh, w: ow, data: out }
+    }
+
+    let k_hw = kh * kw
+    let k_ic = ic * k_hw
+    let ih_i = ih.to_i64()
+    let iw_i = iw.to_i64()
+    let st_i = st.to_i64()
+    let pd_i = pd.to_i64()
+
+    for c_out in 0..oc {
+        let sc = layer.scales[c_out]
+        let bs = layer.bias[c_out]
+        let w_oc = c_out * k_ic
+        for oy in 0..oh {
+            let iy0 = oy.to_i64() * st_i - pd_i
+            for ox in 0..ow {
+                let ix0 = ox.to_i64() * st_i - pd_i
+                let acc: f32 = 0.0f32
+                for c_in in 0..ic {
+                    let w_ic = w_oc + c_in * k_hw
+                    let x_ic = c_in * i_hw
+                    for ky in 0..kh {
+                        let iy = iy0 + ky.to_i64()
+                        if iy >= 0 && iy < ih_i {
+                            let x_row = x_ic + iy.to_u64() * iw
+                            let w_row = w_ic + ky * kw
+                            for kx in 0..kw {
+                                let ix = ix0 + kx.to_i64()
+                                if ix >= 0 && ix < iw_i {
+                                    acc += inp.data[x_row + ix.to_u64()] * layer.weights[w_row + kx].to_f32()
+                                }
+                            }
+                        }
+                    }
+                }
+                let v = acc * sc + bs
+                let av = if act == 1 {
+                    if v > 0.0f32 { v } else { 0.0f32 }
+                } else if act == 2 {
+                    v * pulsenet.bitlinear.sigmoid(v)
+                } else { v }
+                out.push(av)
+            }
+        }
+    }
+    Tensor3D { c: oc, h: oh, w: ow, data: out }
+}
+
+priv fn maxpool2d_3x3_s2_p1(inp: Tensor3D) -> Tensor3D {
+    let ih = inp.h
+    let iw = inp.w
+    let oh = (ih + 2 - 3) / 2 + 1
+    let ow = (iw + 2 - 3) / 2 + 1
+    let i_hw = ih * iw
+    let ih_i = ih.to_i64()
+    let iw_i = iw.to_i64()
+    let out: Vec<f32> = Vec.with_capacity(inp.c * oh * ow)
+
+    for ch in 0..inp.c {
+        let base = ch * i_hw
+        for oy in 0..oh {
+            let iy0 = oy.to_i64() * 2 - 1
+            for ox in 0..ow {
+                let ix0 = ox.to_i64() * 2 - 1
+                let best: f32 = -1.0e30f32
+                for ky in 0..3 {
+                    let iy = iy0 + ky.to_i64()
+                    if iy >= 0 && iy < ih_i {
+                        let row = base + iy.to_u64() * iw
+                        for kx in 0..3 {
+                            let ix = ix0 + kx.to_i64()
+                            if ix >= 0 && ix < iw_i {
+                                let v = inp.data[row + ix.to_u64()]
+                                if v > best { best = v }
+                            }
+                        }
+                    }
+                }
+                out.push(best)
+            }
+        }
+    }
+    Tensor3D { c: inp.c, h: oh, w: ow, data: out }
+}
+
+priv fn add_relu(a: Tensor3D, b: Tensor3D) -> Tensor3D {
+    let n = a.data.len()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let v = a.data[i] + b.data[i]
+        out.push(if v > 0.0f32 { v } else { 0.0f32 })
+    }
+    Tensor3D { c: a.c, h: a.h, w: a.w, data: out }
+}
+
+/// Exact PyTorch `F.interpolate(x, size=(oh, ow), mode="bilinear", align_corners=False)`.
+priv fn bilinear_upsample(inp: Tensor3D, oh: u64, ow: u64) -> Tensor3D {
+    let ih = inp.h
+    let iw = inp.w
+    let i_hw = ih * iw
+    let sy = ih.to_f32() / oh.to_f32()
+    let sx = iw.to_f32() / ow.to_f32()
+    let max_y = (ih - 1).to_f32()
+    let max_x = (iw - 1).to_f32()
+    let out: Vec<f32> = Vec.with_capacity(inp.c * oh * ow)
+
+    for ch in 0..inp.c {
+        let base = ch * i_hw
+        for oy in 0..oh {
+            let fy = (oy.to_f32() + 0.5f32) * sy - 0.5f32
+            let cy = if fy < 0.0f32 { 0.0f32 } else if fy > max_y { max_y } else { fy }
+            let y0 = cy.to_u64()
+            let y1 = if y0 + 1 < ih { y0 + 1 } else { ih - 1 }
+            let wy = cy - y0.to_f32()
+            let wy0 = 1.0f32 - wy
+            for ox in 0..ow {
+                let fx = (ox.to_f32() + 0.5f32) * sx - 0.5f32
+                let cx = if fx < 0.0f32 { 0.0f32 } else if fx > max_x { max_x } else { fx }
+                let x0 = cx.to_u64()
+                let x1 = if x0 + 1 < iw { x0 + 1 } else { iw - 1 }
+                let wx = cx - x0.to_f32()
+                let wx0 = 1.0f32 - wx
+                let v00 = inp.data[base + y0 * iw + x0]
+                let v01 = inp.data[base + y0 * iw + x1]
+                let v10 = inp.data[base + y1 * iw + x0]
+                let v11 = inp.data[base + y1 * iw + x1]
+                let top = v00 * wx0 + v01 * wx
+                let bot = v10 * wx0 + v11 * wx
+                out.push(top * wy0 + bot * wy)
+            }
+        }
+    }
+    Tensor3D { c: inp.c, h: oh, w: ow, data: out }
+}
+
+priv fn concat_channels(a: Tensor3D, b: Tensor3D) -> Tensor3D {
+    let out: Vec<f32> = Vec.with_capacity(a.data.len() + b.data.len())
+    for i in 0..a.data.len() { out.push(a.data[i]) }
+    for i in 0..b.data.len() { out.push(b.data[i]) }
+    Tensor3D { c: a.c + b.c, h: a.h, w: a.w, data: out }
+}
+
+/// Run full BN-folded Int8 ResNet-FPN + FSQ-1024 (`[8,8,4,4]` big-endian basis `[128,16,4,1]`) -> token IDs!
+pub fn encode_tensor_to_ids(codec: OmniResNetFsq, inp: Tensor3D) -> Vec<u32> {
+    let li: u64 = 0
+    let h = conv2d_i8(inp, codec.layers[li], 1)
+    li += 1
+    h = maxpool2d_3x3_s2_p1(h)
+
+    let f3 = Tensor3D { c: 0, h: 0, w: 0, data: [] }
+    for si in 0..4 {
+        let nb = codec.num_blocks[si]
+        for bi in 0..nb {
+            let c1_idx = li
+            let c2_idx = li + 1
+            li += 2
+            let out = conv2d_i8(h, codec.layers[c1_idx], 1)
+            out = conv2d_i8(out, codec.layers[c2_idx], 0)
+            let skip = if si >= 1 && bi == 0 {
+                let ds_idx = li
+                li += 1
+                conv2d_i8(h, codec.layers[ds_idx], 0)
+            } else {
+                h
+            }
+            h = add_relu(out, skip)
+        }
+        if si == 2 {
+            // Clone f3 for FPN fusion
+            let f3d: Vec<f32> = Vec.with_capacity(h.data.len())
+            for k in 0..h.data.len() { f3d.push(h.data[k]) }
+            f3 = Tensor3D { c: h.c, h: h.h, w: h.w, data: f3d }
+        }
+    }
+    let f4u = bilinear_upsample(h, f3.h, f3.w)
+    let fused = concat_channels(f3, f4u)
+    let z0 = conv2d_i8(fused, codec.layers[li], 2)
+    li += 1
+    let z = conv2d_i8(z0, codec.layers[li], 0) // [4, H3, W3]
+
+    // Exact Big-Endian FSQ-1024 matching PyTorch `OmniVisionFSQv2` / `OmniAudioFSQv2`!
+    let hw = z.h * z.w
+    let basis: [u32; 4] = [128u32, 16u32, 4u32, 1u32]
+    let codes: Vec<u32> = Vec.with_capacity(hw)
+    for sp in 0..hw {
+        let code: u32 = 0
+        for ch in 0..4 {
+            let lv = codec.levels[ch]
+            let zv = z.data[ch * hw + sp]
+            let scaled = (pulsenet.codec.fast_tanh(zv) * 0.5f32 + 0.5f32) * (lv - 1).to_f32()
+            let cl = if scaled < 0.0f32 { 0.0f32 } else if scaled > (lv - 1).to_f32() { (lv - 1).to_f32() } else { scaled }
+            let q = (cl + 0.5f32).to_u32()
+            let qc = if q >= lv { lv - 1 } else { q }
+            code += qc * basis[ch]
+        }
+        codes.push(codec.tok_offset + code)
+    }
+    codes
+}
+
+/// Format token IDs as `#IDS:32768,32769,...` for direct submission to `PulseNet :8796 /v1/embeddings`!
+pub fn format_ids_string(ids: [u32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(ids.len() * 6 + 8)
+    out.push_str("#IDS:")
+    for i in 0..ids.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_u64(ids[i].to_u64())
+    }
+    out.to_str() ?? "#IDS:0"
+}
+
+// =========================================================================
+// 2. PURE-BLOOD IMAGE DECODER (PPM P6 + BMP 24/32-bit -> 128x128 ImageNet RGB)
+// =========================================================================
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn skip_ppm_ws(raw: [u8], mut pos: u64) -> u64 {
+    while pos < raw.len() {
+        if is_ws(raw[pos]) {
+            pos += 1
+        } else if raw[pos] == '#' {
+            while pos < raw.len() && raw[pos] != 10u8 { pos += 1 }
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+priv fn read_ppm_uint(raw: [u8], mut pos: u64) -> (u64, u64) fails { OmniCodecError } {
+    pos = skip_ppm_ws(raw, mut pos)
+    if pos >= raw.len() || raw[pos] < '0' || raw[pos] > '9' { fail OmniCodecError.BadFormat }
+    let v: u64 = 0
+    while pos < raw.len() && raw[pos] >= '0' && raw[pos] <= '9' {
+        v = v * 10 + (raw[pos] - '0').to_u64()
+        pos += 1
+    }
+    (v, pos)
+}
+
+/// Load a `.ppm` (`P6`) or uncompressed `.bmp` (24/32-bit) image into a `[3, 128, 128]` ImageNet-normalized tensor!
+pub fn load_image_tensor_128(path: str) -> Tensor3D needs { std.sys.Fs } fails { OmniCodecError } {
+    let raw = std.sys.Fs.read(path) catch {
+        e => fail OmniCodecError.Io(e)
+    }
+    if raw.len() < 16 { fail OmniCodecError.BadFormat }
+    let w: u64 = 0
+    let h: u64 = 0
+    let rgb: Vec<u8> = []
+
+    if raw[0] == 'P' && raw[1] == '6' {
+        let pos: u64 = 2
+        let (pw, p1) = read_ppm_uint(raw, mut pos)?
+        pos = p1
+        let (ph, p2) = read_ppm_uint(raw, mut pos)?
+        pos = p2
+        let (maxv, p3) = read_ppm_uint(raw, mut pos)?
+        pos = p3
+        if maxv != 255 || pw == 0 || ph == 0 || pos >= raw.len() { fail OmniCodecError.BadFormat }
+        pos += 1 // single whitespace byte after 255
+        if pos + pw * ph * 3 > raw.len() { fail OmniCodecError.Truncated }
+        w = pw; h = ph
+        rgb = Vec.with_capacity(w * h * 3)
+        for i in 0..(w * h * 3) { rgb.push(raw[pos + i]) }
+    } else if raw[0] == 'B' && raw[1] == 'M' {
+        if raw.len() < 54 { fail OmniCodecError.Truncated }
+        let data_off = read_u32_le(raw, 10).to_u64()
+        let bw = read_u32_le(raw, 18).to_u64()
+        let bh_raw = read_u32_le(raw, 22).to_i32()
+        let top_down = bh_raw < 0
+        let bh = (if top_down { -bh_raw } else { bh_raw }).to_u64()
+        let bpp = read_u16_le(raw, 28).to_u64()
+        if (bpp != 24 && bpp != 32) || bw == 0 || bh == 0 { fail OmniCodecError.BadFormat }
+        let bpx = bpp / 8
+        let stride = ((bw * bpx + 3) / 4) * 4
+        if data_off + stride * bh > raw.len() { fail OmniCodecError.Truncated }
+        w = bw; h = bh
+        rgb = Vec.with_capacity(w * h * 3)
+        for y in 0..h {
+            let src_y = if top_down { y } else { h - 1 - y }
+            let row = data_off + src_y * stride
+            for x in 0..w {
+                let p = row + x * bpx
+                rgb.push(raw[p + 2]) // R
+                rgb.push(raw[p + 1]) // G
+                rgb.push(raw[p])     // B
+            }
+        }
+    } else {
+        fail OmniCodecError.BadFormat
+    }
+
+    let mean: [f32; 3] = [0.485f32, 0.456f32, 0.406f32]
+    let inv_std: [f32; 3] = [1.0f32 / 0.229f32, 1.0f32 / 0.224f32, 1.0f32 / 0.225f32]
+    let out: Vec<f32> = Vec.with_capacity(3 * 128 * 128)
+    let sy = h.to_f32() / 128.0f32
+    let sx = w.to_f32() / 128.0f32
+    let max_y = (h - 1).to_f32()
+    let max_x = (w - 1).to_f32()
+
+    for ch in 0..3 {
+        let m = mean[ch]
+        let istd = inv_std[ch]
+        for oy in 0..128 {
+            for ox in 0..128 {
+                let px_val = if w == 128 && h == 128 {
+                    rgb[(oy * 128 + ox) * 3 + ch].to_f32()
+                } else {
+                    let fy = (oy.to_f32() + 0.5f32) * sy - 0.5f32
+                    let cy = if fy < 0.0f32 { 0.0f32 } else if fy > max_y { max_y } else { fy }
+                    let y0 = cy.to_u64()
+                    let y1 = if y0 + 1 < h { y0 + 1 } else { h - 1 }
+                    let wy = cy - y0.to_f32()
+                    let fx = (ox.to_f32() + 0.5f32) * sx - 0.5f32
+                    let cx = if fx < 0.0f32 { 0.0f32 } else if fx > max_x { max_x } else { fx }
+                    let x0 = cx.to_u64()
+                    let x1 = if x0 + 1 < w { x0 + 1 } else { w - 1 }
+                    let wx = cx - x0.to_f32()
+                    let v00 = rgb[(y0 * w + x0) * 3 + ch].to_f32()
+                    let v01 = rgb[(y0 * w + x1) * 3 + ch].to_f32()
+                    let v10 = rgb[(y1 * w + x0) * 3 + ch].to_f32()
+                    let v11 = rgb[(y1 * w + x1) * 3 + ch].to_f32()
+                    (v00 * (1.0f32 - wx) + v01 * wx) * (1.0f32 - wy) + (v10 * (1.0f32 - wx) + v11 * wx) * wy
+                }
+                out.push((px_val / 255.0f32 - m) * istd)
+            }
+        }
+    }
+    Tensor3D { c: 3, h: 128, w: 128, data: out }
+}
+
+// =========================================================================
+// 3. PURE-BLOOD WAV DECODER + ZERO-LIBM 1024-PT RADIX-2 FFT + 64-MEL 3-CH
+// =========================================================================
+
+priv fn sin_cos_f64(angle: f64) -> (f64, f64) {
+    let pi = 3.14159265358979323846
+    let two_pi = 6.28318530717958647692
+    let half_pi = 1.57079632679489661923
+    // Range-reduce to [-pi, pi]
+    let k = (angle / two_pi).to_i64()
+    let x = angle - k.to_f64() * two_pi
+    if x > pi { x -= two_pi }
+    if x < -pi { x += two_pi }
+    // Fold into [-pi/2, pi/2]
+    let flip_cos = false
+    if x > half_pi { x = pi - x; flip_cos = true }
+    else if x < -half_pi { x = -pi - x; flip_cos = true }
+    let x2 = x * x
+    let s = x * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 * (1.0 / 5040.0 - x2 * (1.0 / 362880.0 - x2 / 39916800.0)))))
+    let c = 1.0 - x2 * (0.5 - x2 * (1.0 / 24.0 - x2 * (1.0 / 720.0 - x2 * (1.0 / 40320.0 - x2 * (1.0 / 3628800.0 - x2 / 479001600.0)))))
+    (s, if flip_cos { -c } else { c })
+}
+
+priv fn pow10_f64(x: f64) -> f64 {
+    // 10^x = exp(x * ln(10))
+    let y = (x * 2.302585092994046).to_f32()
+    pulsenet.bitlinear.safe_exp(y).to_f64()
+}
+
+priv fn log10_f64(x: f64) -> f64 {
+    pulsenet.bitlinear.safe_ln(x.to_f32()).to_f64() * 0.4342944819032518
+}
+
+priv fn make_mel_filterbank() -> Vec<f32> {
+    let n_mels: u64 = 64
+    let n_bins: u64 = 513
+    let sr = 16000.0
+    let m_min = 2595.0 * log10_f64(1.0 + 40.0 / 700.0)
+    let m_max = 2595.0 * log10_f64(1.0 + 7600.0 / 700.0)
+    let bins: Vec<u64> = Vec.with_capacity(n_mels + 2)
+    for i in 0..(n_mels + 2) {
+        let m = m_min + (m_max - m_min) * (i.to_f64() / (n_mels + 1).to_f64())
+        let hz = 700.0 * (pow10_f64(m / 2595.0) - 1.0)
+        let b = (1025.0 * hz / sr).to_u64()
+        bins.push(if b >= n_bins { n_bins - 1 } else { b })
+    }
+    let fb: Vec<f32> = Vec.with_capacity(n_mels * n_bins)
+    for _ in 0..(n_mels * n_bins) { fb.push(0.0f32) }
+    for m in 1..(n_mels + 1) {
+        let fl = bins[m - 1]
+        let fc = bins[m]
+        let fr = bins[m + 1]
+        let row = (m - 1) * n_bins
+        if fc > fl {
+            for k in fl..fc {
+                fb[row + k] = (k - fl).to_f32() / (fc - fl).to_f32()
+            }
+        }
+        if fr > fc {
+            for k in fc..fr {
+                fb[row + k] = (fr - k).to_f32() / (fr - fc).to_f32()
+            }
+        }
+    }
+    fb
+}
+
+/// In-place 1024-pt Radix-2 Cooley-Tukey FFT (`re`, `im` of length 1024).
+priv fn fft1024_inplace(mut re: Vec<f32>, mut im: Vec<f32>, cos_tw: [f32], sin_tw: [f32]) {
+    let n: u64 = 1024
+    // Bit-reversal permutation
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n >> 1
+        while (j & bit) != 0 {
+            j ^= bit
+            bit >>= 1
+        }
+        j ^= bit
+        if i < j {
+            let tr = re[i]; re[i] = re[j]; re[j] = tr
+            let ti = im[i]; im[i] = im[j]; im[j] = ti
+        }
+    }
+    // 10 butterfly stages
+    let len: u64 = 2
+    while len <= n {
+        let half = len >> 1
+        let step = n / len
+        let i: u64 = 0
+        while i < n {
+            for k in 0..half {
+                let tw = k * step
+                let wr = cos_tw[tw]
+                let wi = sin_tw[tw]
+                let u_idx = i + k
+                let v_idx = u_idx + half
+                let vr = re[v_idx]
+                let vi = im[v_idx]
+                let tr = wr * vr - wi * vi
+                let ti = wr * vi + wi * vr
+                re[v_idx] = re[u_idx] - tr
+                im[v_idx] = im[u_idx] - ti
+                re[u_idx] = re[u_idx] + tr
+                im[u_idx] = im[u_idx] + ti
+            }
+            i += len
+        }
+        len <<= 1
+    }
+}
+
+/// Load a 16-bit PCM `.wav` file -> `[3, 64, 192]` `[LogMel, Δ, Δ²]` tensor matching Python `wav_to_logmel_3ch`!
+pub fn load_wav_logmel_3ch(path: str) -> Tensor3D needs { std.sys.Fs } fails { OmniCodecError } {
+    let raw = std.sys.Fs.read(path) catch {
+        e => fail OmniCodecError.Io(e)
+    }
+    if raw.len() < 44 || raw[0] != 'R' || raw[1] != 'I' || raw[2] != 'F' || raw[3] != 'F' {
+        fail OmniCodecError.BadFormat
+    }
+    let ch: u64 = 1
+    let sr: u64 = 16000
+    let bps: u64 = 16
+    let data_pos: u64 = 0
+    let data_len: u64 = 0
+    let pos: u64 = 12
+    while pos + 8 <= raw.len() {
+        let c0 = raw[pos]; let c1 = raw[pos + 1]; let c2 = raw[pos + 2]; let c3 = raw[pos + 3]
+        let csz = read_u32_le(raw, pos + 4).to_u64()
+        pos += 8
+        if c0 == 'f' && c1 == 'm' && c2 == 't' && c3 == ' ' && csz >= 16 && pos + 16 <= raw.len() {
+            ch = read_u16_le(raw, pos + 2).to_u64()
+            sr = read_u32_le(raw, pos + 4).to_u64()
+            bps = read_u16_le(raw, pos + 14).to_u64()
+        } else if c0 == 'd' && c1 == 'a' && c2 == 't' && c3 == 'a' {
+            data_pos = pos
+            data_len = std.num.min(csz, raw.len() - pos)
+            break
+        }
+        pos += csz + (csz & 1)
+    }
+    if data_len == 0 || bps != 16 || ch == 0 { fail OmniCodecError.BadFormat }
+
+    let n_frames_in = data_len / (2 * ch)
+    let mono: Vec<f32> = Vec.with_capacity(n_frames_in)
+    let inv_ch = 1.0f32 / (ch.to_f32() * 32768.0f32)
+    for fi in 0..n_frames_in {
+        let acc: f32 = 0.0f32
+        let base = data_pos + fi * 2 * ch
+        for c in 0..ch {
+            acc += read_i16_le(raw, base + c * 2).to_f32()
+        }
+        mono.push(acc * inv_ch)
+    }
+
+    // Resample to 16 kHz if needed & pad/trim to 96,524 samples (192 frames * hop 500 + 1024)
+    let need: u64 = 191 * 500 + 1024
+    let wav: Vec<f32> = Vec.with_capacity(need)
+    if sr == 16000 {
+        let keep = std.num.min(mono.len(), 96000u64)
+        for i in 0..keep { wav.push(mono[i]) }
+    } else if mono.len() > 1 {
+        let n_out = std.num.min(96000u64, (mono.len() * 16000) / sr)
+        let scale = (mono.len() - 1).to_f32() / std.num.max(1u64, n_out - 1).to_f32()
+        for i in 0..n_out {
+            let p = i.to_f32() * scale
+            let i0 = p.to_u64()
+            let i1 = if i0 + 1 < mono.len() { i0 + 1 } else { mono.len() - 1 }
+            let f = p - i0.to_f32()
+            wav.push(mono[i0] * (1.0f32 - f) + mono[i1] * f)
+        }
+    }
+    while wav.len() < need { wav.push(0.0f32) }
+
+    // Precompute Hann(1024), FFT twiddles, and 64-band Mel filterbank
+    let pi = 3.14159265358979323846
+    let hann: Vec<f32> = Vec.with_capacity(1024)
+    for n in 0..1024 {
+        let (_, c) = sin_cos_f64((2.0 * pi * n.to_f64()) / 1023.0)
+        hann.push((0.5 * (1.0 - c)).to_f32())
+    }
+    let cos_tw: Vec<f32> = Vec.with_capacity(512)
+    let sin_tw: Vec<f32> = Vec.with_capacity(512)
+    for k in 0..512 {
+        let (s, c) = sin_cos_f64((-2.0 * pi * k.to_f64()) / 1024.0)
+        cos_tw.push(c.to_f32())
+        sin_tw.push(s.to_f32())
+    }
+    let mel_fb = make_mel_filterbank()
+
+    // Compute [64, 192] LogMel
+    let n_frames: u64 = 192
+    let n_mels: u64 = 64
+    let n_bins: u64 = 513
+    let lm: Vec<f32> = Vec.with_capacity(n_mels * n_frames)
+    for _ in 0..(n_mels * n_frames) { lm.push(0.0f32) }
+    let re: Vec<f32> = Vec.with_capacity(1024)
+    let im: Vec<f32> = Vec.with_capacity(1024)
+    for _ in 0..1024 { re.push(0.0f32); im.push(0.0f32) }
+    let pwr: Vec<f32> = Vec.with_capacity(n_bins)
+    for _ in 0..n_bins { pwr.push(0.0f32) }
+
+    let sum_lm: f64 = 0.0
+    for fi in 0..n_frames {
+        let base = fi * 500
+        for n in 0..1024 {
+            re[n] = wav[base + n] * hann[n]
+            im[n] = 0.0f32
+        }
+        fft1024_inplace(mut re, mut im, cos_tw, sin_tw)
+        for k in 0..n_bins {
+            pwr[k] = re[k] * re[k] + im[k] * im[k]
+        }
+        for m in 0..n_mels {
+            let row = m * n_bins
+            let acc: f32 = 0.0f32
+            for k in 0..n_bins {
+                let w = mel_fb[row + k]
+                if w > 0.0f32 { acc += pwr[k] * w }
+            }
+            let safe_m = if acc < 1.0e-6f32 { 1.0e-6f32 } else { acc }
+            let v = pulsenet.bitlinear.safe_ln(safe_m)
+            lm[m * n_frames + fi] = v
+            sum_lm += v.to_f64()
+        }
+    }
+
+    let tot = (n_mels * n_frames).to_f64()
+    let mean_v = (sum_lm / tot).to_f32()
+    let var_acc: f64 = 0.0
+    for i in 0..lm.len() {
+        let d = (lm[i] - mean_v).to_f64()
+        var_acc += d * d
+    }
+    let inv_std = pulsenet.bitlinear.safe_rsqrt((var_acc / tot).to_f32() + 1.0e-10f32)
+    // Match `1 / (std + 1e-5)`
+    let std_v = 1.0f32 / inv_std
+    let denom = 1.0f32 / (std_v + 1.0e-5f32)
+    for i in 0..lm.len() {
+        let nv = (lm[i] - mean_v) * denom
+        lm[i] = if nv < -4.0f32 { -4.0f32 } else if nv > 4.0f32 { 4.0f32 } else { nv }
+    }
+
+    // Stack [LogMel, d1*2, d2*2] into [3, 64, 192]
+    let hw = n_mels * n_frames
+    let out: Vec<f32> = Vec.with_capacity(3 * hw)
+    for i in 0..hw { out.push(lm[i]) }
+    let d1_raw: Vec<f32> = Vec.with_capacity(hw)
+    for m in 0..n_mels {
+        let row = m * n_frames
+        d1_raw.push(0.0f32)
+        for t in 1..n_frames { d1_raw.push(lm[row + t] - lm[row + t - 1]) }
+    }
+    for i in 0..hw { out.push(d1_raw[i] * 2.0f32) }
+    for m in 0..n_mels {
+        let row = m * n_frames
+        out.push(0.0f32)
+        for t in 1..n_frames { out.push((d1_raw[row + t] - d1_raw[row + t - 1]) * 2.0f32) }
+    }
+    Tensor3D { c: 3, h: 64, w: 192, data: out }
+}

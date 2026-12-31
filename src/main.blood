@@ -19,11 +19,13 @@ priv fn has_flag(args: [str], flag: str) -> bool {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    print_line("PulseNet v1.7.3 — Bi-Head Tri-LDS v4 + Pure-Blood depth-expand (L->2L) + ONNX Scan + Batched MRL + Vocab Transfer + LoRA-TTT (Native Blood)")?
+    print_line("PulseNet v1.8.0 — Bi-Head Tri-LDS v4 + Pure-Blood Omni-FSQ v2 (.pcodec v2) + #IDS Multimodal + MRL + LoRA-TTT (Native Blood)")?
     print_line("")?
     print_line("Usage: pulsenet <command> [options]")?
     print_line("")?
     print_line("Commands:")?
+    print_line("  encode-image --pcodec V.pcodec --input img.ppm|bmp         Pure-Blood ResNet34-FPN Vision FSQ v2 -> #IDS:32768..33791")?
+    print_line("  encode-audio --pcodec A.pcodec --input clip.wav            Pure-Blood ResNet18-FPN Audio  FSQ v2 -> #IDS:33792..34815")?
     print_line("  bench       [--json]                                       Train with STE QAT + AdamW, verify 1.58-bit parity & .pnet v3")?
     print_line("  arch-ablation                                              A/B proof: Tri-LDS v3 (+eig) vs Tri-LDS v4 Householder (-eig) state tracking")?
     print_line("  codec-bench [--json]                                       Benchmark native Blood Vision, RGB, Video-Delta & Audio FSQ Codecs")?
@@ -306,6 +308,78 @@ pub fn main() -> u8 {
                     .Err(_) => {
                         print_line("pulsenet: failed to load verified .pnet checkpoint `${model_path}`")?
                         exit_code = 1
+                    }
+                }
+            } else if cmd == "encode-image" {
+                let pcodec_path = ""
+                let input_path = ""
+                let i: u64 = 1
+                while i < args.len() {
+                    if args[i] == "--pcodec" && i + 1 < args.len() {
+                        pcodec_path = args[i + 1].clone(); i += 2
+                    } else if args[i] == "--input" && i + 1 < args.len() {
+                        input_path = args[i + 1].clone(); i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                if pcodec_path.is_empty() || input_path.is_empty() {
+                    print_line("Usage: pulsenet encode-image --pcodec omni_vision_fsq_v2.pcodec --input photo.ppm|bmp")?
+                    exit_code = 1
+                } else {
+                    match try pulsenet.omnicodec.load_pcodec_v2(pcodec_path) {
+                        .Ok(codec) => {
+                            match try pulsenet.omnicodec.load_image_tensor_128(input_path) {
+                                .Ok(ten) => {
+                                    let ids = pulsenet.omnicodec.encode_tensor_to_ids(codec, ten)
+                                    print_line(pulsenet.omnicodec.format_ids_string(ids))?
+                                }
+                                .Err(_) => {
+                                    print_line("pulsenet: failed to decode image `${input_path}` (supports .ppm P6 & .bmp 24/32-bit)")?
+                                    exit_code = 1
+                                }
+                            }
+                        }
+                        .Err(_) => {
+                            print_line("pulsenet: failed to load or BLAKE3-verify .pcodec v2 `${pcodec_path}`")?
+                            exit_code = 1
+                        }
+                    }
+                }
+            } else if cmd == "encode-audio" {
+                let pcodec_path = ""
+                let input_path = ""
+                let i: u64 = 1
+                while i < args.len() {
+                    if args[i] == "--pcodec" && i + 1 < args.len() {
+                        pcodec_path = args[i + 1].clone(); i += 2
+                    } else if args[i] == "--input" && i + 1 < args.len() {
+                        input_path = args[i + 1].clone(); i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                if pcodec_path.is_empty() || input_path.is_empty() {
+                    print_line("Usage: pulsenet encode-audio --pcodec omni_audio_fsq_v2.pcodec --input clip.wav")?
+                    exit_code = 1
+                } else {
+                    match try pulsenet.omnicodec.load_pcodec_v2(pcodec_path) {
+                        .Ok(codec) => {
+                            match try pulsenet.omnicodec.load_wav_logmel_3ch(input_path) {
+                                .Ok(ten) => {
+                                    let ids = pulsenet.omnicodec.encode_tensor_to_ids(codec, ten)
+                                    print_line(pulsenet.omnicodec.format_ids_string(ids))?
+                                }
+                                .Err(_) => {
+                                    print_line("pulsenet: failed to decode 16-bit PCM WAV `${input_path}`")?
+                                    exit_code = 1
+                                }
+                            }
+                        }
+                        .Err(_) => {
+                            print_line("pulsenet: failed to load or BLAKE3-verify .pcodec v2 `${pcodec_path}`")?
+                            exit_code = 1
+                        }
                     }
                 }
             } else if cmd == "codec-bench" {
