@@ -878,11 +878,9 @@ pub fn serve_http(
         let client_res = try std.sys.Net.accept(listener)
         match move client_res {
             .Ok(conn) => {
-                for _i in 0..500 {
-                    let Some(req) = read_http_request(conn) else { break }
-                    let keep_alive = !req.3
+                if read_http_request(conn) is .Some(req) {
                     let resp = handle_request(mut srv, req.0, req.1, req.2)
-                    if !write_http_response(conn, resp, keep_alive) || !keep_alive { break }
+                    let _ = write_http_response(conn, resp, false)
                 }
                 std.sys.Net.close_quiet(move conn)
                 continue(served + 1)
