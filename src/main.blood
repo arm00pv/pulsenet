@@ -19,7 +19,7 @@ priv fn has_flag(args: [str], flag: str) -> bool {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    print_line("PulseNet v1.9.0 — Bi-Head Tri-LDS v5 (ShortConv + 4-Band MRL AttnPool) + Pure-Blood Omni-FSQ v2 (.pcodec v2) + #IDS Multimodal + LoRA-TTT (Native Blood)")?
+    print_line("PulseNet v2.0.1 — Pure-Blood T-MAC 4-Trit LUT + Pulse-ColLDS MaxSim + Bi-Head Tri-LDS v5 + Omni-FSQ v2 (.pcodec v2) + #IDS Multimodal + LoRA-TTT (Native Blood)")?
     print_line("")?
     print_line("Usage: pulsenet <command> [options]")?
     print_line("")?
@@ -226,7 +226,7 @@ pub fn main() -> u8 {
                 print_usage()?
             } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
                 let abi = pulsenet.ffi.pulsenet_version_abi()
-                print_line("pulsenet 1.9.0 (abi=${abi}, Bi-Head Tri-LDS v5 ShortConv+4BandAttnPool + Pure-Blood Omni-FSQ v2 .pcodec + #IDS Multimodal + MRL + LoRA-TTT)")?
+                print_line("pulsenet 2.0.1 (abi=${abi}, Pure-Blood T-MAC 4-Trit LUT + Pulse-ColLDS MaxSim + Bi-Head Tri-LDS v5 + Omni-FSQ v2 .pcodec + #IDS Multimodal + MRL + LoRA-TTT)")?
             } else if cmd == "arch-ablation" {
                 let n_steps: u64 = 16
                 let (v3_hits, v4_hits) = pulsenet.model.bench_householder_state_tracking(n_steps)

@@ -422,14 +422,15 @@ pub fn int8_matvec_transpose(m: Int8Matrix, y: [f32]) -> Vec<f32> {
     out
 }
 
-/// Fast deterministic `exp(x)` approximation clamped safely to `[-20, 20]` (zero NaN/Inf).
+/// Fast deterministic `exp(x)` approximation clamped safely to `[-20, 20]` (zero NaN/Inf, guaranteed bounded loop).
 pub fn safe_exp(x: f32) -> f32 {
-    let clamped = if x > 20.0f32 { 20.0f32 } else if x < -20.0f32 { -20.0f32 } else { x }
+    let clamped = if !(x > -20.0f32) { -20.0f32 } else if x > 20.0f32 { 20.0f32 } else { x }
     // Range reduction: e^x = 2^k * e^r, where k = round(x / ln2), r in [-0.35, 0.35]
     let ln2 = 0.6931471805599453f64
     let xd = clamped.to_f64()
     let kf = xd / ln2
-    let k: i64 = if kf >= 0.0 { (kf + 0.5).to_i64() } else { (kf - 0.5).to_i64() }
+    let raw_k: i64 = if kf >= 0.0 { (kf + 0.5).to_i64() } else { (kf - 0.5).to_i64() }
+    let k: i64 = if raw_k > 30 { 30 } else if raw_k < -30 { -30 } else { raw_k }
     let r = xd - (k.to_f64() * ln2)
     // Degree-5 minimax Taylor polynomial for e^r on [-0.35, 0.35] (< 1e-7 relative error)
     let er = 1.0 + r * (1.0 + r * (0.5 + r * (0.1666666667 + r * (0.0416666667 + r * 0.0083333333))))
@@ -476,15 +477,16 @@ pub fn silu(x: f32) -> f32 {
     x * sigmoid(x)
 }
 
-/// Fast Newton-Raphson inverse square root `1 / sqrt(x)` for RMSNorm (zero external math lib!).
+/// Fast Newton-Raphson inverse square root `1 / sqrt(x)` for RMSNorm (zero external math lib, NaN/Inf-safe!).
 pub fn safe_rsqrt(x: f32) -> f32 {
-    let v: f64 = if x < 0.000001f32 { 0.000001f64 } else { x.to_f64() }
-    // Initial guess via repeated halving/doubling
+    let v: f64 = if !(x >= 0.000001f32) { 0.000001f64 } else if x > 1000000000000000000000000000000.0f32 { 1000000000000000000000000000000.0f64 } else { x.to_f64() }
+    // Initial guess via repeated halving/doubling with strict termination guard
     let m: f64 = v
     let g: f64 = 1.0f64
+    let it: u64 = 0
     // Keep m strictly inside [0.5, 2.0] so (1.5 - 0.5 * v * g^2) >= 0.5 > 0 ALWAYS (never flips sign!)
-    while m > 2.0 { m *= 0.25; g *= 0.5 }
-    while m < 0.5 { m *= 4.0; g *= 2.0 }
+    while m > 2.0 && it < 64 { m *= 0.25; g *= 0.5; it += 1 }
+    while m < 0.5 && it < 128 { m *= 4.0; g *= 2.0; it += 1 }
     for _ in 0..8 {
         g = g * (1.5 - 0.5 * v * g * g)
     }

@@ -729,3 +729,19 @@ test "collds: Pure-Blood embed_collds_ternary + collds_maxsim + HTTP POST /v1/co
     let r_scr = pulsenet.server.handle_request(mut srv, "POST", "/v1/collds/score", "{\"query\":\"ABCDEFGH\",\"documents\":[\"abcdefgh\",\"ABCDEFGH\"],\"alpha\":0.4,\"max_k\":4,\"landmark_dim\":16}")
     assert r_scr.status == 200 && r_scr.body.contains("\"collds_ranking\"") && r_scr.body.contains("\"results\":[{\"index\":1,")
 }
+
+test "math: safe_rsqrt & safe_exp terminate deterministically on NaN, +Inf, -Inf, and huge floats" {
+    let z = 0.0f32
+    let nan = z / z
+    let pinf = 1.0f32 / z
+    let ninf = -1.0f32 / z
+    let r_nan = pulsenet.bitlinear.safe_rsqrt(nan)
+    let r_pinf = pulsenet.bitlinear.safe_rsqrt(pinf)
+    let r_ninf = pulsenet.bitlinear.safe_rsqrt(ninf)
+    let r_zero = pulsenet.bitlinear.safe_rsqrt(0.0f32)
+    assert r_nan > 0.0f32 && r_pinf >= 0.0f32 && r_ninf > 0.0f32 && r_zero > 900.0f32
+    let e_nan = pulsenet.bitlinear.safe_exp(nan)
+    let e_pinf = pulsenet.bitlinear.safe_exp(pinf)
+    let e_ninf = pulsenet.bitlinear.safe_exp(ninf)
+    assert e_nan >= 0.0f32 && e_pinf > 1000.0f32 && e_ninf >= 0.0f32 && e_ninf < 0.001f32
+}
