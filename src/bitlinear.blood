@@ -87,14 +87,132 @@ pub fn quantize_absmean_ternary(weights: [f32], rows: u64, cols: u64) -> Ternary
     }
 }
 
-/// Fast Byte-Aligned 4x-Unrolled 1.58-bit BitLinear Matrix-Vector Multiply (`y = scale * (Q · x)`).
-/// Hoists bounds/alignment checks outside the inner loop, skips all-zero 4-trit bytes, and unpacks
-/// 4 ternary weights per byte into 4 independent accumulators for clean LLVM auto-vectorization (zero `std.Unsafe`!).
+/// Precomputed Pure-Blood `T-MAC` 4-Trit Lookup Table (`256` entries per 4-weight byte = `192 KiB` L2-resident for `D=768`).
+/// Precompute ONCE per activation vector `x` and reuse across shared projections (`w_k, w_v, w_q, w_alpha, w_beta` or `w_gate, w_up`)!
+/// Replaces 4 shifts + 4 masks + 4 LUT loads + 4 multiplies + 1 branch with **1 single LUT load + 1 add** per 4 ternary weights!
+pub struct TMacTable {
+    pub n4: u64
+    pub lut: Vec<f32>
+}
+
+pub fn tmac_precompute(x: [f32]) -> TMacTable {
+    let n4 = x.len() >> 2
+    let lut: Vec<f32> = Vec.with_capacity(n4 * 256)
+    let lo: [f32; 16] = [0.0f32; 16]
+    let hi: [f32; 16] = [0.0f32; 16]
+    for bi in 0..n4 {
+        let base = bi << 2
+        let x0 = x[base]
+        let x1 = x[base + 1]
+        let x2 = x[base + 2]
+        let x3 = x[base + 3]
+        let nx0 = 0.0f32 - x0
+        let nx1 = 0.0f32 - x1
+        let nx2 = 0.0f32 - x2
+        let nx3 = 0.0f32 - x3
+
+        lo[0] = 0.0f32;       lo[1] = x0;        lo[2] = nx0;       lo[3] = 0.0f32
+        lo[4] = x1;           lo[5] = x1 + x0;   lo[6] = x1 + nx0;  lo[7] = x1
+        lo[8] = nx1;          lo[9] = nx1 + x0;  lo[10] = nx1 + nx0; lo[11] = nx1
+        lo[12] = 0.0f32;      lo[13] = x0;       lo[14] = nx0;      lo[15] = 0.0f32
+
+        hi[0] = 0.0f32;       hi[1] = x2;        hi[2] = nx2;       hi[3] = 0.0f32
+        hi[4] = x3;           hi[5] = x3 + x2;   hi[6] = x3 + nx2;  hi[7] = x3
+        hi[8] = nx3;          hi[9] = nx3 + x2;  hi[10] = nx3 + nx2; hi[11] = nx3
+        hi[12] = 0.0f32;      hi[13] = x2;       hi[14] = nx2;      hi[15] = 0.0f32
+
+        for h in 0..16 {
+            let hv = hi[h]
+            for l in 0..16 {
+                lut.push(hv + lo[l])
+            }
+        }
+    }
+    TMacTable { n4, lut }
+}
+
+/// Zero-Multiply, Zero-Shift, Zero-Branch `T-MAC` 4-Trit Table-Lookup Matrix-Vector Multiply (`y = scale * (Q · x)`).
+/// Unrolled 4 bytes (16 ternary weights!) per loop step into 4 independent FP32 accumulators.
+pub fn bitlinear_matvec_tmac(m: TernaryMatrix, tbl: TMacTable, x: [f32]) -> Vec<f32> {
+    let cols = m.cols
+    let n4 = cols >> 2
+    if (cols & 3u64) != 0u64 || n4 != tbl.n4 || (m.rows * n4) > m.packed.len() {
+        return bitlinear_matvec(m, x)
+    }
+    let out: Vec<f32> = Vec.with_capacity(m.rows)
+    let n16 = n4 >> 2
+    for r in 0..m.rows {
+        let p_base = r * n4
+        let a0: f32 = 0.0f32
+        let a1: f32 = 0.0f32
+        let a2: f32 = 0.0f32
+        let a3: f32 = 0.0f32
+        for g in 0..n16 {
+            let bi = g << 2
+            let pb = p_base + bi
+            let tb = bi << 8
+            a0 += tbl.lut[tb + m.packed[pb].to_u64()]
+            a1 += tbl.lut[tb + 256u64 + m.packed[pb + 1].to_u64()]
+            a2 += tbl.lut[tb + 512u64 + m.packed[pb + 2].to_u64()]
+            a3 += tbl.lut[tb + 768u64 + m.packed[pb + 3].to_u64()]
+        }
+        let acc = (a0 + a1) + (a2 + a3)
+        let bi = n16 << 2
+        while bi < n4 {
+            acc += tbl.lut[(bi << 8) + m.packed[p_base + bi].to_u64()]
+            bi += 1
+        }
+        out.push(acc * m.scale)
+    }
+    out
+}
+
+/// Fast Pure-Blood 1.58-bit BitLinear Matrix-Vector Multiply (`y = scale * (Q · x)`).
+/// Automatically accelerates large matrices (`rows >= 32`, `cols % 4 == 0`) with an L1-resident
+/// 2-Trit `T-MAC` 16-entry nibble lookup table (`24 KiB` for `D=768`, zero multiplies, zero branches!).
 pub fn bitlinear_matvec(m: TernaryMatrix, x: [f32]) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity(m.rows)
     let cols = m.cols
     let xlen = x.len()
     let plen = m.packed.len()
+
+    if m.rows >= 32 && (cols & 3u64) == 0u64 && cols <= xlen {
+        let n4 = cols >> 2
+        if m.rows * n4 <= plen {
+            let lut_lo: Vec<f32> = Vec.with_capacity(n4 * 16)
+            let lut_hi: Vec<f32> = Vec.with_capacity(n4 * 16)
+            for bi in 0..n4 {
+                let base = bi << 2
+                let x0 = x[base];     let x1 = x[base + 1]
+                let x2 = x[base + 2]; let x3 = x[base + 3]
+                let nx0 = 0.0f32 - x0; let nx1 = 0.0f32 - x1
+                let nx2 = 0.0f32 - x2; let nx3 = 0.0f32 - x3
+                lut_lo.push(0.0f32);    lut_lo.push(x0);       lut_lo.push(nx0);       lut_lo.push(0.0f32)
+                lut_lo.push(x1);        lut_lo.push(x1 + x0);  lut_lo.push(x1 + nx0);  lut_lo.push(x1)
+                lut_lo.push(nx1);       lut_lo.push(nx1 + x0); lut_lo.push(nx1 + nx0); lut_lo.push(nx1)
+                lut_lo.push(0.0f32);    lut_lo.push(x0);       lut_lo.push(nx0);       lut_lo.push(0.0f32)
+
+                lut_hi.push(0.0f32);    lut_hi.push(x2);       lut_hi.push(nx2);       lut_hi.push(0.0f32)
+                lut_hi.push(x3);        lut_hi.push(x3 + x2);  lut_hi.push(x3 + nx2);  lut_hi.push(x3)
+                lut_hi.push(nx3);       lut_hi.push(nx3 + x2); lut_hi.push(nx3 + nx2); lut_hi.push(nx3)
+                lut_hi.push(0.0f32);    lut_hi.push(x2);       lut_hi.push(nx2);       lut_hi.push(0.0f32)
+            }
+            for r in 0..m.rows {
+                let p_base = r * n4
+                let a0: f32 = 0.0f32
+                let a1: f32 = 0.0f32
+                for bi in 0..n4 {
+                    let b = m.packed[p_base + bi]
+                    let tb = bi << 4
+                    a0 += lut_lo[tb + (b & 0x0Fu8).to_u64()]
+                    a1 += lut_hi[tb + (b >> 4u8).to_u64()]
+                }
+                out.push((a0 + a1) * m.scale)
+            }
+            return out
+        }
+    }
+
     let lut: [f32; 4] = [0.0f32, 1.0f32, -1.0f32, 0.0f32]
 
     for r in 0..m.rows {

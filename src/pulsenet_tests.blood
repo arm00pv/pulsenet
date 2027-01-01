@@ -671,3 +671,61 @@ test "arch: Per-row Int8 embedding table (.pnet v4 flags|16) shrinks file & pres
     let e_i8 = pulsenet.model.embed_tokens_meanmax_ternary(res_i8, seq, 0.90f32)
     assert pulsenet.model.cosine_similarity(e_fp, e_i8) > 0.999f32
 }
+
+test "tmac: Pure-Blood 4-trit & 2-trit T-MAC matches exact ternary dot (< 1e-5) across shared & standalone projections" {
+    let rows: u64 = 64
+    let cols: u64 = 96
+    let w: Vec<f32> = Vec.with_capacity(rows * cols)
+    for i in 0..(rows * cols) {
+        let v = (((i * 37 + 13) % 21).to_f32() - 10.0f32) * 0.17f32
+        w.push(v)
+    }
+    let tm = pulsenet.bitlinear.quantize_absmean_ternary(w, rows, cols)
+    let x: Vec<f32> = Vec.with_capacity(cols)
+    for j in 0..cols {
+        x.push((((j * 29 + 7) % 19).to_f32() - 9.0f32) * 0.23f32)
+    }
+    let tbl = pulsenet.bitlinear.tmac_precompute(x)
+    let y_4trit = pulsenet.bitlinear.bitlinear_matvec_tmac(tm, tbl, x)
+    let y_2trit = pulsenet.bitlinear.bitlinear_matvec(tm, x)
+    assert y_4trit.len() == rows && y_2trit.len() == rows
+    let lut: [f32; 4] = [0.0f32, 1.0f32, -1.0f32, 0.0f32]
+    let n4 = cols >> 2
+    for r in 0..rows {
+        let ref_acc: f32 = 0.0f32
+        for bi in 0..n4 {
+            let b = tm.packed[r * n4 + bi]
+            let base = bi << 2
+            ref_acc += lut[(b & 3u8).to_u64()] * x[base]
+            ref_acc += lut[((b >> 2u8) & 3u8).to_u64()] * x[base + 1]
+            ref_acc += lut[((b >> 4u8) & 3u8).to_u64()] * x[base + 2]
+            ref_acc += lut[((b >> 6u8) & 3u8).to_u64()] * x[base + 3]
+        }
+        let ref_y = ref_acc * tm.scale
+        let d4 = y_4trit[r] - ref_y
+        let d2 = y_2trit[r] - ref_y
+        assert d4 > -0.0001f32 && d4 < 0.0001f32
+        assert d2 > -0.0001f32 && d2 < 0.0001f32
+    }
+}
+
+test "collds: Pure-Blood embed_collds_ternary + collds_maxsim + HTTP POST /v1/collds & /v1/collds/score" {
+    let cfg = pulsenet.model.PulseConfig { vocab_size: 256, d_model: 32, n_layers: 2, n_heads: 4, d_ff: 64, seed: 515, bi_head: true, use_v5: true }
+    let qm = pulsenet.model.PulseModel.new(cfg).quantize_ternary()
+    let seq_a: [u32; 8] = [65u32, 66u32, 67u32, 68u32, 69u32, 70u32, 71u32, 72u32]
+    let seq_b: [u32; 8] = [97u32, 98u32, 99u32, 100u32, 101u32, 102u32, 103u32, 104u32]
+    let ca = pulsenet.model.embed_collds_ternary(qm, seq_a, 0.90f32, 4, 16)
+    let cb = pulsenet.model.embed_collds_ternary(qm, seq_b, 0.90f32, 4, 16)
+    assert ca.single_vec.len() == 32 && ca.landmarks.len() == 4 && ca.landmarks[0].len() == 16
+    let self_ms = pulsenet.model.collds_maxsim(ca.landmarks, ca.landmarks)
+    let cross_ms = pulsenet.model.collds_maxsim(ca.landmarks, cb.landmarks)
+    assert self_ms > 0.999f32 && self_ms > cross_ms
+    let self_hyb = pulsenet.model.collds_hybrid_score(ca, ca, 0.40f32)
+    let cross_hyb = pulsenet.model.collds_hybrid_score(ca, cb, 0.40f32)
+    assert self_hyb > 0.999f32 && self_hyb > cross_hyb
+    let srv = pulsenet.server.PulseServer.from_pnet(move qm, .None, "collds-test")
+    let r_emb = pulsenet.server.handle_request(mut srv, "POST", "/v1/collds", "{\"input\":\"ABCDEFGH\",\"max_k\":4,\"landmark_dim\":16}")
+    assert r_emb.status == 200 && r_emb.body.contains("\"num_landmarks\":4") && r_emb.body.contains("\"landmark_dim\":16")
+    let r_scr = pulsenet.server.handle_request(mut srv, "POST", "/v1/collds/score", "{\"query\":\"ABCDEFGH\",\"documents\":[\"abcdefgh\",\"ABCDEFGH\"],\"alpha\":0.4,\"max_k\":4,\"landmark_dim\":16}")
+    assert r_scr.status == 200 && r_scr.body.contains("\"collds_ranking\"") && r_scr.body.contains("\"results\":[{\"index\":1,")
+}

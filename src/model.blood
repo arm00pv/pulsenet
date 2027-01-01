@@ -474,19 +474,21 @@ pub fn forward_step_ternary(
     for li in 0..qm.layers.len() {
         let lay = qm.layers[li]
         let xn = pulsenet.bitlinear.rmsnorm(h)
-        let k = pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec(lay.w_k, xn))
-        let v = pulsenet.bitlinear.bitlinear_matvec(lay.w_v, xn)
-        let q = pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec(lay.w_q, xn))
-        let a_raw = pulsenet.bitlinear.bitlinear_matvec(lay.w_alpha, xn)
-        let b_raw = pulsenet.bitlinear.bitlinear_matvec(lay.w_beta, xn)
+        let xn_tbl = pulsenet.bitlinear.tmac_precompute(xn)
+        let k = pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_k, xn_tbl, xn))
+        let v = pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_v, xn_tbl, xn)
+        let q = pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_q, xn_tbl, xn))
+        let a_raw = pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_alpha, xn_tbl, xn)
+        let b_raw = pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_beta, xn_tbl, xn)
         let read_y = multihead_liquid_delta_update(mut state, li, k, v, q, a_raw, b_raw, qm.cfg.householder)
         let proj = pulsenet.bitlinear.bitlinear_matvec(lay.w_out, read_y)
         let next_h: Vec<f32> = Vec.with_capacity(d)
         for j in 0..d { next_h.push(h[j] + proj[j]) }
         if lay.d_ff > 0 {
             let fn_in = pulsenet.bitlinear.rmsnorm(next_h)
-            let g_vec = pulsenet.bitlinear.bitlinear_matvec(lay.w_gate, fn_in)
-            let u_vec = pulsenet.bitlinear.bitlinear_matvec(lay.w_up, fn_in)
+            let ff_tbl = pulsenet.bitlinear.tmac_precompute(fn_in)
+            let g_vec = pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_gate, ff_tbl, fn_in)
+            let u_vec = pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_up, ff_tbl, fn_in)
             let swi: Vec<f32> = Vec.with_capacity(lay.d_ff)
             for j in 0..lay.d_ff { swi.push(pulsenet.bitlinear.silu(g_vec[j]) * u_vec[j]) }
             let down = pulsenet.bitlinear.bitlinear_matvec(lay.w_down, swi)
@@ -520,19 +522,21 @@ pub fn forward_step_ternary_hidden(
     for li in 0..qm.layers.len() {
         let lay = qm.layers[li]
         let xn = pulsenet.bitlinear.rmsnorm(h)
-        let k = pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec(lay.w_k, xn))
-        let v = pulsenet.bitlinear.bitlinear_matvec(lay.w_v, xn)
-        let q = pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec(lay.w_q, xn))
-        let a_raw = pulsenet.bitlinear.bitlinear_matvec(lay.w_alpha, xn)
-        let b_raw = pulsenet.bitlinear.bitlinear_matvec(lay.w_beta, xn)
+        let xn_tbl = pulsenet.bitlinear.tmac_precompute(xn)
+        let k = pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_k, xn_tbl, xn))
+        let v = pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_v, xn_tbl, xn)
+        let q = pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_q, xn_tbl, xn))
+        let a_raw = pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_alpha, xn_tbl, xn)
+        let b_raw = pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_beta, xn_tbl, xn)
         let read_y = multihead_liquid_delta_update(mut state, li, k, v, q, a_raw, b_raw, qm.cfg.householder)
         let proj = pulsenet.bitlinear.bitlinear_matvec(lay.w_out, read_y)
         let next_h: Vec<f32> = Vec.with_capacity(d)
         for j in 0..d { next_h.push(h[j] + proj[j]) }
         if lay.d_ff > 0 {
             let fn_in = pulsenet.bitlinear.rmsnorm(next_h)
-            let g_vec = pulsenet.bitlinear.bitlinear_matvec(lay.w_gate, fn_in)
-            let u_vec = pulsenet.bitlinear.bitlinear_matvec(lay.w_up, fn_in)
+            let ff_tbl = pulsenet.bitlinear.tmac_precompute(fn_in)
+            let g_vec = pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_gate, ff_tbl, fn_in)
+            let u_vec = pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_up, ff_tbl, fn_in)
             let swi: Vec<f32> = Vec.with_capacity(lay.d_ff)
             for j in 0..lay.d_ff { swi.push(pulsenet.bitlinear.silu(g_vec[j]) * u_vec[j]) }
             let down = pulsenet.bitlinear.bitlinear_matvec(lay.w_down, swi)
@@ -620,11 +624,12 @@ priv fn forward_sequence_bihead_ternary(qm: TernaryPulseModel, tokens: [u32]) ->
         }
         for t in 0..n {
             let xc = xcs[t]
-            ks.push(pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec(lay.w_k, xc)))
-            vs.push(pulsenet.bitlinear.bitlinear_matvec(lay.w_v, xc))
-            qs.push(pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec(lay.w_q, xc)))
-            as_raw.push(pulsenet.bitlinear.bitlinear_matvec(lay.w_alpha, xc))
-            bs_raw.push(pulsenet.bitlinear.bitlinear_matvec(lay.w_beta, xc))
+            let xc_tbl = pulsenet.bitlinear.tmac_precompute(xc)
+            ks.push(pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_k, xc_tbl, xc)))
+            vs.push(pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_v, xc_tbl, xc))
+            qs.push(pulsenet.bitlinear.rmsnorm(pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_q, xc_tbl, xc)))
+            as_raw.push(pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_alpha, xc_tbl, xc))
+            bs_raw.push(pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_beta, xc_tbl, xc))
             read_ys.push(make_zeros(d))
         }
 
@@ -682,8 +687,9 @@ priv fn forward_sequence_bihead_ternary(qm: TernaryPulseModel, tokens: [u32]) ->
             for j in 0..d { next_h.push(h_prev[j] + proj[j]) }
             if lay.d_ff > 0 {
                 let fn_in = pulsenet.bitlinear.rmsnorm(next_h)
-                let g_vec = pulsenet.bitlinear.bitlinear_matvec(lay.w_gate, fn_in)
-                let u_vec = pulsenet.bitlinear.bitlinear_matvec(lay.w_up, fn_in)
+                let ff_tbl = pulsenet.bitlinear.tmac_precompute(fn_in)
+                let g_vec = pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_gate, ff_tbl, fn_in)
+                let u_vec = pulsenet.bitlinear.bitlinear_matvec_tmac(lay.w_up, ff_tbl, fn_in)
                 let swi: Vec<f32> = Vec.with_capacity(lay.d_ff)
                 for j in 0..lay.d_ff { swi.push(pulsenet.bitlinear.silu(g_vec[j]) * u_vec[j]) }
                 let down = pulsenet.bitlinear.bitlinear_matvec(lay.w_down, swi)
@@ -1905,4 +1911,113 @@ pub fn expand_depth_ternary(qm: TernaryPulseModel) -> TernaryPulseModel {
         lm_bias: qm.lm_bias.clone()
         q_pool: qm.q_pool.clone()
     }
+}
+
+/// Pure-Blood `Pulse-ColLDS` Multi-Vector Output (`768-D` single-vector + up to `16` L2-normalized `256-D` contextual landmarks).
+/// Bit-exact with `BloodHIP`'s GPU `k_landmark_pool_fwd` & `bloodhip-collds-bench`!
+pub struct ColLdsOutput {
+    pub single_vec: Vec<f32>
+    pub landmarks: Vec<Vec<f32>>
+}
+
+pub fn embed_collds_ternary(qm: TernaryPulseModel, tokens: [u32], mean_weight: f32, max_k: u64, lm_dim: u64) -> ColLdsOutput {
+    let d = qm.cfg.d_model
+    let k_lim = std.num.max(1u64, max_k)
+    let md = std.num.min(d, std.num.max(1u64, lm_dim))
+    if tokens.is_empty() {
+        return ColLdsOutput { single_vec: make_zeros(d), landmarks: [] }
+    }
+    let h_seq = if qm.cfg.bi_head || qm.cfg.conv1d_io || qm.cfg.use_v5 {
+        forward_sequence_bihead_ternary(qm, tokens)
+    } else {
+        let st = PulseState.new(qm.cfg)
+        let seq: Vec<Vec<f32>> = Vec.with_capacity(tokens.len())
+        for t in 0..tokens.len() { seq.push(forward_step_ternary_hidden(qm, mut st, tokens[t])) }
+        seq
+    }
+    let n = h_seq.len()
+
+    // 1. Single-Vector 90/10 Mean+Max (or v5 4-band attn) L2-normalized embedding
+    let single_vec = if qm.cfg.use_v5 && qm.q_pool.len() == d {
+        pool_v5_attn_meanmax(h_seq, qm.q_pool, d, mean_weight)
+    } else {
+        let mean_acc = make_zeros(d)
+        let max_acc: Vec<f32> = Vec.with_capacity(d)
+        for _ in 0..d { max_acc.push(-1e30f32) }
+        for t in 0..n {
+            for j in 0..d {
+                let v = h_seq[t][j]
+                mean_acc[j] = mean_acc[j] + v
+                if v > max_acc[j] { max_acc[j] = v }
+            }
+        }
+        let inv_n = 1.0f32 / n.to_f32()
+        let mw = if mean_weight < 0.0f32 { 0.0f32 } else if mean_weight > 1.0f32 { 1.0f32 } else { mean_weight }
+        let xw = 1.0f32 - mw
+        let sv = make_zeros(d)
+        let sq: f32 = 0.0f32
+        for j in 0..d {
+            let val = mw * (mean_acc[j] * inv_n) + xw * max_acc[j]
+            sv[j] = val
+            sq += val * val
+        }
+        if sq > 1e-12f32 {
+            let inv_norm = pulsenet.bitlinear.safe_rsqrt(sq + 1e-8f32)
+            for j in 0..d { sv[j] = sv[j] * inv_norm }
+        }
+        sv
+    }
+
+    // 2. K-Segment Contextual Landmarks (`K = min(n, max_k)`, L2-normalized `md`-dim)
+    let n_seg = std.num.min(n, k_lim)
+    let landmarks: Vec<Vec<f32>> = Vec.with_capacity(n_seg)
+    for s in 0..n_seg {
+        let t0 = (s * n) / n_seg
+        let t1_raw = ((s + 1) * n) / n_seg
+        let t1 = if t1_raw > t0 { t1_raw } else { t0 + 1 }
+        let inv = 1.0f32 / (t1 - t0).to_f32()
+        let seg = make_zeros(md)
+        let sq: f32 = 0.0f32
+        for j in 0..md {
+            let acc: f32 = 0.0f32
+            for t in t0..t1 { acc += h_seq[t][j] }
+            let val = acc * inv
+            seg[j] = val
+            sq += val * val
+        }
+        if sq > 1e-12f32 {
+            let inv_norm = pulsenet.bitlinear.safe_rsqrt(sq + 1e-8f32)
+            for j in 0..md { seg[j] = seg[j] * inv_norm }
+        }
+        landmarks.push(seg)
+    }
+    ColLdsOutput { single_vec, landmarks }
+}
+
+/// Exact `Pulse-ColLDS` Late-Interaction `MaxSim` Score: `(1 / |Q|) * sum_{i in Q} max_{j in D} dot(q_i, d_j)`.
+pub fn collds_maxsim(q_lm: [Vec<f32>], d_lm: [Vec<f32>]) -> f32 {
+    if q_lm.is_empty() || d_lm.is_empty() { return 0.0f32 }
+    let sum: f32 = 0.0f32
+    for i in 0..q_lm.len() {
+        let qv = q_lm[i]
+        let best: f32 = -1e30f32
+        for j in 0..d_lm.len() {
+            let dv = d_lm[j]
+            let n = std.num.min(qv.len(), dv.len())
+            let dot: f32 = 0.0f32
+            for k in 0..n { dot += qv[k] * dv[k] }
+            if dot > best { best = dot }
+        }
+        sum += best
+    }
+    sum / q_lm.len().to_f32()
+}
+
+/// Hybrid `Pulse-ColLDS` Score: `alpha * dot(q.single, d.single) + (1 - alpha) * MaxSim(q.landmarks, d.landmarks)`.
+pub fn collds_hybrid_score(q: ColLdsOutput, d: ColLdsOutput, alpha: f32) -> f32 {
+    let n = std.num.min(q.single_vec.len(), d.single_vec.len())
+    let sdot: f32 = 0.0f32
+    for k in 0..n { sdot += q.single_vec[k] * d.single_vec[k] }
+    let ms = collds_maxsim(q.landmarks, d.landmarks)
+    alpha * sdot + (1.0f32 - alpha) * ms
 }

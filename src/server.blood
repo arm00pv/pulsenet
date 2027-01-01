@@ -559,6 +559,187 @@ priv fn handle_openai_embeddings(srv: PulseServer, body: str) -> HttpResponse {
     json_ok(out.to_str() ?? "{}")
 }
 
+/// Pure-Blood `POST /v1/collds` endpoint: returns single-vector MRL embedding + `K <= 16` L2-normalized `256-D`
+/// `Pulse-ColLDS` contextual landmarks in a single O(N) Bi-Head Tri-LDS v5 pass (zero KV cache, zero extra weights!).
+priv fn handle_collds_embed(srv: PulseServer, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let parsed: Option<(Vec<str>, str, u64, u64, u64)> = try {
+        let inputs: Vec<str> = []
+        if cur.opt_field("input")? is .Some(iv) {
+            match iv.kind()? {
+                .Array => {
+                    let iter = iv
+                    while iter.next_elem()? is .Some(el) {
+                        inputs.push(el.as_str()?)
+                    }
+                }
+                _ => {
+                    inputs.push(iv.as_str()?)
+                }
+            }
+        }
+        let model_req = cur.str_or("model", srv.model_label)?
+        let max_k = cur.u64_or("max_k", 16)?
+        let lm_dim = cur.u64_or("landmark_dim", 256)?
+        let req_dim = cur.u64_or("dimensions", 0)?
+        Option<(Vec<str>, str, u64, u64, u64)>.Some((inputs, model_req, max_k, lm_dim, req_dim))
+    } catch {
+        std.json.Bad { .. } => Option<(Vec<str>, str, u64, u64, u64)>.None
+    }
+    let Some(inp) = parsed else {
+        return json_err(400, "Invalid collds JSON: expected {\"input\":\"...\" or [\"...\"],\"max_k\":16,\"landmark_dim\":256}")
+    }
+    let items: Vec<str> = if inp.0.is_empty() { [""] } else { inp.0 }
+    let max_k = std.num.min(32u64, std.num.max(1u64, inp.2))
+    let lm_dim = std.num.min(srv.qmodel.cfg.d_model, std.num.max(16u64, inp.3))
+    let total_toks: u64 = 0
+    let out = std.bytes.Bytes.with_capacity(items.len() * 4096 + 256)
+    out.push_str("{\"object\":\"list\",\"data\":[")
+    for idx in 0..items.len() {
+        if idx > 0 { out.push_byte(',') }
+        let pids = encode_text(srv, items[idx])
+        total_toks += pids.len()
+        let col = pulsenet.model.embed_collds_ternary(srv.qmodel, pids, 0.90f32, max_k, lm_dim)
+        let out_dim = if inp.4 > 0 && inp.4 < col.single_vec.len() { inp.4 } else { col.single_vec.len() }
+        let svec: Vec<f32> = Vec.with_capacity(out_dim)
+        let sq: f32 = 0.0f32
+        for i in 0..out_dim {
+            let v = col.single_vec[i]
+            svec.push(v)
+            sq += v * v
+        }
+        if out_dim < col.single_vec.len() && sq > 1e-12f32 {
+            let inv_n = pulsenet.bitlinear.safe_rsqrt(sq)
+            for i in 0..out_dim { svec[i] = svec[i] * inv_n }
+        }
+        out.push_str("{\"object\":\"collds\",\"index\":")
+        out.push_u64(idx)
+        out.push_str(",\"embedding\":[")
+        for i in 0..svec.len() {
+            if i > 0 { out.push_byte(',') }
+            push_f32_3dp(mut out, svec[i])
+        }
+        out.push_str("],\"num_landmarks\":")
+        out.push_u64(col.landmarks.len())
+        out.push_str(",\"landmark_dim\":")
+        out.push_u64(lm_dim)
+        out.push_str(",\"landmarks\":[")
+        for s in 0..col.landmarks.len() {
+            if s > 0 { out.push_byte(',') }
+            out.push_byte('[')
+            let lv = col.landmarks[s]
+            for j in 0..lv.len() {
+                if j > 0 { out.push_byte(',') }
+                push_f32_3dp(mut out, lv[j])
+            }
+            out.push_byte(']')
+        }
+        out.push_str("]}")
+    }
+    out.push_str("],\"model\":")
+    pulsenet.bitlinear.push_json_str(mut out, inp.1)
+    out.push_str(",\"usage\":{\"prompt_tokens\":")
+    out.push_u64(total_toks)
+    out.push_str(",\"total_tokens\":")
+    out.push_u64(total_toks)
+    out.push_str("}}")
+    json_ok(out.to_str() ?? "{}")
+}
+
+/// Pure-Blood `POST /v1/collds/score` late-interaction reranker: scores `query` against `documents`
+/// using `alpha * dot(q_single, d_single) + (1 - alpha) * MaxSim(q_landmarks, d_landmarks)` and returns ranked results!
+priv fn handle_collds_score(srv: PulseServer, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let parsed: Option<(str, Vec<str>, f32, u64, u64)> = try {
+        let query = cur.str_or("query", "")?
+        let docs: Vec<str> = []
+        if cur.opt_field("documents")? is .Some(dv) {
+            match dv.kind()? {
+                .Array => {
+                    let iter = dv
+                    while iter.next_elem()? is .Some(el) {
+                        docs.push(el.as_str()?)
+                    }
+                }
+                _ => {
+                    docs.push(dv.as_str()?)
+                }
+            }
+        }
+        let alpha = cur.f64_or("alpha", 0.40)?.to_f32()
+        let max_k = cur.u64_or("max_k", 16)?
+        let lm_dim = cur.u64_or("landmark_dim", 256)?
+        Option<(str, Vec<str>, f32, u64, u64)>.Some((query, docs, alpha, max_k, lm_dim))
+    } catch {
+        std.json.Bad { .. } => Option<(str, Vec<str>, f32, u64, u64)>.None
+    }
+    let Some(inp) = parsed else {
+        return json_err(400, "Invalid collds/score JSON: expected {\"query\":\"...\",\"documents\":[\"...\"],\"alpha\":0.4}")
+    }
+    let alpha = if inp.2 < 0.0f32 { 0.0f32 } else if inp.2 > 1.0f32 { 1.0f32 } else { inp.2 }
+    let max_k = std.num.min(32u64, std.num.max(1u64, inp.3))
+    let lm_dim = std.num.min(srv.qmodel.cfg.d_model, std.num.max(16u64, inp.4))
+    let q_toks = encode_text(srv, inp.0)
+    let q_col = pulsenet.model.embed_collds_ternary(srv.qmodel, q_toks, 0.90f32, max_k, lm_dim)
+    let n_docs = inp.1.len()
+    let idxs: Vec<u64> = Vec.with_capacity(n_docs)
+    let hybrids: Vec<f32> = Vec.with_capacity(n_docs)
+    let singles: Vec<f32> = Vec.with_capacity(n_docs)
+    let maxsims: Vec<f32> = Vec.with_capacity(n_docs)
+    let total_toks = q_toks.len()
+    for i in 0..n_docs {
+        let d_toks = encode_text(srv, inp.1[i])
+        total_toks += d_toks.len()
+        let d_col = pulsenet.model.embed_collds_ternary(srv.qmodel, d_toks, 0.90f32, max_k, lm_dim)
+        let sn = std.num.min(q_col.single_vec.len(), d_col.single_vec.len())
+        let sdot: f32 = 0.0f32
+        for k in 0..sn { sdot += q_col.single_vec[k] * d_col.single_vec[k] }
+        let ms = pulsenet.model.collds_maxsim(q_col.landmarks, d_col.landmarks)
+        let hyb = alpha * sdot + (1.0f32 - alpha) * ms
+        idxs.push(i)
+        hybrids.push(hyb)
+        singles.push(sdot)
+        maxsims.push(ms)
+    }
+    // Insertion sort descending by hybrid_score
+    for i in 1..n_docs {
+        let j = i
+        while j > 0 && hybrids[j] > hybrids[j - 1] {
+            let ti = idxs[j]; idxs[j] = idxs[j - 1]; idxs[j - 1] = ti
+            let th = hybrids[j]; hybrids[j] = hybrids[j - 1]; hybrids[j - 1] = th
+            let ts = singles[j]; singles[j] = singles[j - 1]; singles[j - 1] = ts
+            let tm = maxsims[j]; maxsims[j] = maxsims[j - 1]; maxsims[j - 1] = tm
+            j -= 1
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(n_docs * 128 + 256)
+    out.push_str("{\"object\":\"collds_ranking\",\"model\":")
+    pulsenet.bitlinear.push_json_str(mut out, srv.model_label)
+    out.push_str(",\"alpha\":")
+    push_f32_3dp(mut out, alpha)
+    out.push_str(",\"query_landmarks\":")
+    out.push_u64(q_col.landmarks.len())
+    out.push_str(",\"landmark_dim\":")
+    out.push_u64(lm_dim)
+    out.push_str(",\"results\":[")
+    for r in 0..n_docs {
+        if r > 0 { out.push_byte(',') }
+        out.push_str("{\"index\":")
+        out.push_u64(idxs[r])
+        out.push_str(",\"hybrid_score\":")
+        push_f32_3dp(mut out, hybrids[r])
+        out.push_str(",\"single_score\":")
+        push_f32_3dp(mut out, singles[r])
+        out.push_str(",\"maxsim_score\":")
+        push_f32_3dp(mut out, maxsims[r])
+        out.push_byte('}')
+    }
+    out.push_str("],\"usage\":{\"total_tokens\":")
+    out.push_u64(total_toks)
+    out.push_str("}}")
+    json_ok(out.to_str() ?? "{}")
+}
+
 pub fn handle_request(
     mut srv: PulseServer,
     method: str,
@@ -570,6 +751,8 @@ pub fn handle_request(
     if method == "GET" && path == "/v1/models" { return handle_openai_models(srv) }
     if method == "POST" && path == "/v1/chat/completions" { return handle_openai_chat(mut srv, body) }
     if method == "POST" && (path == "/v1/embeddings" || path == "/api/embed") { return handle_openai_embeddings(srv, body) }
+    if method == "POST" && path == "/v1/collds" { return handle_collds_embed(srv, body) }
+    if method == "POST" && path == "/v1/collds/score" { return handle_collds_score(srv, body) }
     if method == "GET" && path == "/v1/state/info" { return handle_state_info(srv) }
     if method == "POST" && path == "/v1/state/reset" { return handle_state_reset(mut srv) }
     if method == "POST" && path == "/v1/adapt" { return handle_adapt(mut srv, body) }
@@ -658,7 +841,7 @@ priv fn write_http_response(fd: std.os.Fd, resp: HttpResponse, keep_alive: bool)
     out.push_str(resp.content_type)
     out.push_str("\r\nContent-Length: ")
     out.push_u64(resp.body.len())
-    out.push_str("\r\nX-PulseNet-Version: 1.7.3")
+    out.push_str("\r\nX-PulseNet-Version: 2.0.0")
     if keep_alive {
         out.push_str("\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
     } else {
@@ -683,7 +866,7 @@ pub fn serve_http(
     defer std.sys.Net.close_quiet(move listener)
 
     let st_bytes = srv.live_state.state_bytes()
-    std.sys.Stdio.write_out("PulseNet v1.9.0 (Bi-Head Tri-LDS v5 ShortConv+4BandAttnPool + Pure-Blood Omni-FSQ v2 .pcodec + #IDS Multimodal + MRL + LoRA-TTT) Server on http://127.0.0.1:${port}\n")?
+    std.sys.Stdio.write_out("PulseNet v2.0.0 (Pure-Blood T-MAC 4-Trit LUT + Native Pulse-ColLDS MaxSim + Bi-Head Tri-LDS v5 + Omni-FSQ v2 .pcodec + MRL + LoRA-TTT) Server on http://127.0.0.1:${port}\n")?
     std.sys.Stdio.write_out("  Neural Lab UI : http://127.0.0.1:${port}/ui\n")?
     std.sys.Stdio.write_out("  Active Model  : ${srv.model_label} (vocab=${srv.qmodel.cfg.vocab_size}, d=${srv.qmodel.cfg.d_model}, L=${srv.qmodel.cfg.n_layers}, H=${srv.qmodel.cfg.n_heads}, O(1) state=${st_bytes}B)\n")?
 
