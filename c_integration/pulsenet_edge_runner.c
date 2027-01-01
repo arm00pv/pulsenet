@@ -953,6 +953,106 @@ static size_t embed_text_vec(const PulseModel *m, const BtokVocab *btok, int has
     return n;
 }
 
+/* Native `Pulse-ColLDS` Multi-Vector Encoder: single-vector (`d_model`) + `K <= max_k` L2-normalized `lm_dim` landmarks in ONE O(N) pass! */
+static size_t embed_text_collds(const PulseModel *m, const BtokVocab *btok, int has_btok,
+                                const char *text, float *state, size_t state_n,
+                                float *out_single, float *out_lm, uint32_t max_k, uint32_t lm_dim,
+                                uint32_t *out_k, float *scratch, float pool_mean_w) {
+    memset(state, 0, state_n * sizeof(float));
+    memset(out_single, 0, m->d_model * sizeof(float));
+    *out_k = 0;
+    size_t plen = strlen(text);
+    uint32_t *pids = (uint32_t *)malloc((plen + 1) * sizeof(uint32_t));
+    size_t n = plen;
+    if (has_btok) n = encode_btok(btok, text, pids);
+    else for (size_t i = 0; i < plen; i++) pids[i] = (uint8_t)text[i];
+    if (n == 0) { free(pids); return 0; }
+    uint32_t d = m->d_model;
+    float *h_seq = (float *)malloc(n * d * sizeof(float));
+    if (m->bi_head || m->conv1d_io) {
+        forward_sequence_bihead(m, pids, n, h_seq, scratch);
+    } else {
+        for (size_t i = 0; i < n; i++) forward_step_hidden(m, state, pids[i], h_seq + i * d, scratch);
+    }
+    free(pids);
+    float *max_acc = (float *)malloc(d * sizeof(float));
+    for (uint32_t j = 0; j < d; j++) max_acc[j] = -1e30f;
+    for (size_t i = 0; i < n; i++) {
+        const float *hi = h_seq + i * d;
+        for (uint32_t j = 0; j < d; j++) {
+            out_single[j] += hi[j];
+            if (hi[j] > max_acc[j]) max_acc[j] = hi[j];
+        }
+    }
+    float inv_n = 1.0f / (float)n;
+    float mw = pool_mean_w < 0.0f ? 0.0f : (pool_mean_w > 1.0f ? 1.0f : pool_mean_w);
+    float xw = 1.0f - mw;
+    float sq = 0.0f;
+    for (uint32_t j = 0; j < d; j++) {
+        float val = mw * (out_single[j] * inv_n) + xw * max_acc[j];
+        out_single[j] = val;
+        sq += val * val;
+    }
+    free(max_acc);
+    if (sq > 1e-12f) {
+        float inv_norm = 1.0f / sqrtf(sq + 1e-8f);
+        for (uint32_t j = 0; j < d; j++) out_single[j] *= inv_norm;
+    }
+    uint32_t k_lim = max_k < 1 ? 1 : (max_k > 32 ? 32 : max_k);
+    uint32_t md = lm_dim < 16 ? 16 : (lm_dim > d ? d : lm_dim);
+    uint32_t n_seg = (uint32_t)(n < (size_t)k_lim ? n : (size_t)k_lim);
+    *out_k = n_seg;
+    for (uint32_t s = 0; s < n_seg; s++) {
+        size_t t0 = ((size_t)s * n) / n_seg;
+        size_t t1 = ((size_t)(s + 1) * n) / n_seg;
+        if (t1 <= t0) t1 = t0 + 1;
+        float inv = 1.0f / (float)(t1 - t0);
+        float *dst = out_lm + (size_t)s * md;
+        float lsq = 0.0f;
+        for (uint32_t j = 0; j < md; j++) {
+            float acc = 0.0f;
+            for (size_t t = t0; t < t1; t++) acc += h_seq[t * d + j];
+            float v = acc * inv;
+            dst[j] = v;
+            lsq += v * v;
+        }
+        if (lsq > 1e-12f) {
+            float inv_ln = 1.0f / sqrtf(lsq + 1e-8f);
+            for (uint32_t j = 0; j < md; j++) dst[j] *= inv_ln;
+        }
+    }
+    free(h_seq);
+    return n;
+}
+
+static float collds_maxsim_c(const float *q_lm, uint32_t qk, const float *d_lm, uint32_t dk, uint32_t md) {
+    if (qk == 0 || dk == 0) return 0.0f;
+    float sum = 0.0f;
+    for (uint32_t i = 0; i < qk; i++) {
+        const float *qv = q_lm + (size_t)i * md;
+        float best = -1e30f;
+        for (uint32_t j = 0; j < dk; j++) {
+            const float *dv = d_lm + (size_t)j * md;
+            float dot = 0.0f;
+            for (uint32_t k = 0; k < md; k++) dot += qv[k] * dv[k];
+            if (dot > best) best = dot;
+        }
+        sum += best;
+    }
+    return sum / (float)qk;
+}
+
+static float json_extract_f32(const char *json, const char *key, float def_val) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return def_val;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == ':' || *p == '\r' || *p == '\n') p++;
+    if ((*p < '0' || *p > '9') && *p != '-' && *p != '.') return def_val;
+    return strtof(p, NULL);
+}
+
 /* =========================================================================
  * SIMD-Accelerated HTTP/1.1 Server (`--serve <port>`):
  *   GET  /health
@@ -1129,7 +1229,7 @@ static int run_http_server(
             snprintf(
                 resp, RESP_CAP,
                 "{\"status\":\"ok\",\"engine\":\"pulsenet-edge\",\"arch\":\"Bi-Head-Tri-LDS-v4-Hybrid-1.58bit\","
-                "\"version\":\"1.2.2\",\"bi_head\":%s,\"householder\":%s,\"backend\":\"%s-%dT\",\"vocab_size\":%u,\"d_model\":%u,"
+                "\"version\":\"1.3.0\",\"collds\":true,\"bi_head\":%s,\"householder\":%s,\"backend\":\"%s-%dT\",\"vocab_size\":%u,\"d_model\":%u,"
                 "\"n_layers\":%u,\"n_heads\":%u,\"o1_state_bytes\":%zu,\"kv_cache_bytes\":0}",
                 m->bi_head ? "true" : "false", m->householder ? "true" : "false",
                 PULSENET_HAS_NEON ? "NEON" : (PULSENET_HAS_AVX2 ? "AVX2" : "SCALAR"), g_num_threads,
@@ -1173,6 +1273,77 @@ static int run_http_server(
                 resp + pos, RESP_CAP - pos,
                 "],\"model\":\"pulse-embed-edge\",\"usage\":{\"prompt_tokens\":%zu,\"total_tokens\":%zu},\"dimensions\":%u}",
                 total_toks, total_toks, out_dim);
+            send_http_json(cli, 200, "OK", resp);
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/collds") == 0 && body_ptr) {
+            int n_items = json_extract_inputs(body_ptr, "input", items, ITEM_CAP, MAX_BATCH);
+            if (n_items <= 0) { items[0][0] = '\0'; n_items = 1; }
+            uint32_t max_k = json_extract_u32(body_ptr, "max_k", 16);
+            if (max_k < 1) max_k = 1; else if (max_k > 32) max_k = 32;
+            uint32_t lm_dim = json_extract_u32(body_ptr, "landmark_dim", 256);
+            if (lm_dim < 16) lm_dim = 16; else if (lm_dim > m->d_model) lm_dim = m->d_model;
+            float *lm_buf = (float *)malloc((size_t)max_k * lm_dim * sizeof(float));
+            size_t total_toks = 0;
+            size_t pos = (size_t)snprintf(resp, RESP_CAP, "{\"object\":\"list\",\"data\":[");
+            for (int bi = 0; bi < n_items && pos + 128 < RESP_CAP; bi++) {
+                uint32_t k_out = 0;
+                total_toks += embed_text_collds(m, btok, has_btok, items[bi], state, state_n, vec, lm_buf, max_k, lm_dim, &k_out, scratch, 0.90f);
+                pos += (size_t)snprintf(resp + pos, RESP_CAP - pos, "%s{\"object\":\"collds\",\"index\":%d,\"embedding\":[", bi ? "," : "", bi);
+                for (uint32_t i = 0; i < m->d_model && pos + 24 < RESP_CAP; i++)
+                    pos += (size_t)snprintf(resp + pos, RESP_CAP - pos, "%s%.4f", i ? "," : "", vec[i]);
+                pos += (size_t)snprintf(resp + pos, RESP_CAP - pos, "],\"num_landmarks\":%u,\"landmark_dim\":%u,\"landmarks\":[", k_out, lm_dim);
+                for (uint32_t s = 0; s < k_out && pos + 32 < RESP_CAP; s++) {
+                    pos += (size_t)snprintf(resp + pos, RESP_CAP - pos, "%s[", s ? "," : "");
+                    for (uint32_t j = 0; j < lm_dim && pos + 24 < RESP_CAP; j++)
+                        pos += (size_t)snprintf(resp + pos, RESP_CAP - pos, "%s%.4f", j ? "," : "", lm_buf[(size_t)s * lm_dim + j]);
+                    pos += (size_t)snprintf(resp + pos, RESP_CAP - pos, "]");
+                }
+                pos += (size_t)snprintf(resp + pos, RESP_CAP - pos, "]}");
+            }
+            free(lm_buf);
+            snprintf(resp + pos, RESP_CAP - pos, "],\"model\":\"pulse-embed-edge\",\"usage\":{\"prompt_tokens\":%zu,\"total_tokens\":%zu}}", total_toks, total_toks);
+            send_http_json(cli, 200, "OK", resp);
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/collds/score") == 0 && body_ptr) {
+            char *q_str = (char *)malloc(ITEM_CAP);
+            q_str[0] = '\0';
+            char *q_arr[1] = { q_str };
+            json_extract_inputs(body_ptr, "query", q_arr, ITEM_CAP, 1);
+            int n_docs = json_extract_inputs(body_ptr, "documents", items, ITEM_CAP, MAX_BATCH);
+            float alpha = json_extract_f32(body_ptr, "alpha", 0.40f);
+            if (alpha < 0.0f) alpha = 0.0f; else if (alpha > 1.0f) alpha = 1.0f;
+            uint32_t max_k = json_extract_u32(body_ptr, "max_k", 16);
+            if (max_k < 1) max_k = 1; else if (max_k > 32) max_k = 32;
+            uint32_t lm_dim = json_extract_u32(body_ptr, "landmark_dim", 256);
+            if (lm_dim < 16) lm_dim = 16; else if (lm_dim > m->d_model) lm_dim = m->d_model;
+            float *q_sv = (float *)malloc((size_t)m->d_model * sizeof(float));
+            float *q_lm = (float *)malloc((size_t)max_k * lm_dim * sizeof(float));
+            float *d_lm = (float *)malloc((size_t)max_k * lm_dim * sizeof(float));
+            uint32_t qk = 0;
+            size_t total_toks = embed_text_collds(m, btok, has_btok, q_str, state, state_n, q_sv, q_lm, max_k, lm_dim, &qk, scratch, 0.90f);
+            int idxs[64]; float hybs[64], sgls[64], mss[64];
+            for (int i = 0; i < n_docs; i++) {
+                uint32_t dk = 0;
+                total_toks += embed_text_collds(m, btok, has_btok, items[i], state, state_n, vec, d_lm, max_k, lm_dim, &dk, scratch, 0.90f);
+                float sdot = 0.0f;
+                for (uint32_t j = 0; j < m->d_model; j++) sdot += q_sv[j] * vec[j];
+                float ms = collds_maxsim_c(q_lm, qk, d_lm, dk, lm_dim);
+                idxs[i] = i; sgls[i] = sdot; mss[i] = ms; hybs[i] = alpha * sdot + (1.0f - alpha) * ms;
+            }
+            for (int i = 1; i < n_docs; i++) {
+                int j = i;
+                while (j > 0 && hybs[j] > hybs[j - 1]) {
+                    int ti = idxs[j]; idxs[j] = idxs[j - 1]; idxs[j - 1] = ti;
+                    float th = hybs[j]; hybs[j] = hybs[j - 1]; hybs[j - 1] = th;
+                    float ts = sgls[j]; sgls[j] = sgls[j - 1]; sgls[j - 1] = ts;
+                    float tm = mss[j]; mss[j] = mss[j - 1]; mss[j - 1] = tm;
+                    j--;
+                }
+            }
+            size_t pos = (size_t)snprintf(resp, RESP_CAP, "{\"object\":\"collds_ranking\",\"model\":\"pulse-embed-edge\",\"alpha\":%.3f,\"query_landmarks\":%u,\"landmark_dim\":%u,\"results\":[", alpha, qk, lm_dim);
+            for (int r = 0; r < n_docs && pos + 128 < RESP_CAP; r++) {
+                pos += (size_t)snprintf(resp + pos, RESP_CAP - pos, "%s{\"index\":%d,\"hybrid_score\":%.4f,\"single_score\":%.4f,\"maxsim_score\":%.4f}", r ? "," : "", idxs[r], hybs[r], sgls[r], mss[r]);
+            }
+            snprintf(resp + pos, RESP_CAP - pos, "],\"usage\":{\"total_tokens\":%zu}}", total_toks);
+            free(d_lm); free(q_lm); free(q_sv); free(q_str);
             send_http_json(cli, 200, "OK", resp);
         } else {
             send_http_json(cli, 404, "Not Found", "{\"error\":\"Unknown endpoint\"}");
