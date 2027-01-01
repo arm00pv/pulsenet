@@ -1920,10 +1920,11 @@ pub struct ColLdsOutput {
     pub landmarks: Vec<Vec<f32>>
 }
 
-pub fn embed_collds_ternary(qm: TernaryPulseModel, tokens: [u32], mean_weight: f32, max_k: u64, lm_dim: u64) -> ColLdsOutput {
+pub fn embed_collds_ternary(qm: TernaryPulseModel, tokens: [u32], mean_weight: f32, max_k: u64, lm_dim: u64, lm_off: u64 = 0) -> ColLdsOutput {
     let d = qm.cfg.d_model
     let k_lim = std.num.max(1u64, max_k)
-    let md = std.num.min(d, std.num.max(1u64, lm_dim))
+    let off = if lm_off < d { lm_off } else { 0u64 }
+    let md = std.num.min(d - off, std.num.max(1u64, lm_dim))
     if tokens.is_empty() {
         return ColLdsOutput { single_vec: make_zeros(d), landmarks: [] }
     }
@@ -1980,7 +1981,7 @@ pub fn embed_collds_ternary(qm: TernaryPulseModel, tokens: [u32], mean_weight: f
         let sq: f32 = 0.0f32
         for j in 0..md {
             let acc: f32 = 0.0f32
-            for t in t0..t1 { acc += h_seq[t][j] }
+            for t in t0..t1 { acc += h_seq[t][off + j] }
             let val = acc * inv
             seg[j] = val
             sq += val * val

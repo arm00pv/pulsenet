@@ -1169,7 +1169,7 @@ static size_t embed_text_vec(const PulseModel *m, const BtokVocab *btok, int has
 /* Native `Pulse-ColLDS` Multi-Vector Encoder: single-vector (`d_model`) + `K <= max_k` L2-normalized `lm_dim` landmarks in ONE O(N) pass! */
 static size_t embed_text_collds(const PulseModel *m, const BtokVocab *btok, int has_btok,
                                 const char *text, float *state, size_t state_n,
-                                float *out_single, float *out_lm, uint32_t max_k, uint32_t lm_dim,
+                                float *out_single, float *out_lm, uint32_t max_k, uint32_t lm_dim, uint32_t lm_off,
                                 uint32_t *out_k, float *scratch, float pool_mean_w) {
     memset(state, 0, state_n * sizeof(float));
     memset(out_single, 0, m->d_model * sizeof(float));
@@ -1212,7 +1212,8 @@ static size_t embed_text_collds(const PulseModel *m, const BtokVocab *btok, int 
         for (uint32_t j = 0; j < d; j++) out_single[j] *= inv_norm;
     }
     uint32_t k_lim = max_k < 1 ? 1 : (max_k > 32 ? 32 : max_k);
-    uint32_t md = lm_dim < 16 ? 16 : (lm_dim > d ? d : lm_dim);
+    uint32_t off = (lm_off < d) ? lm_off : 0u;
+    uint32_t md = lm_dim < 16 ? 16 : (lm_dim > (d - off) ? (d - off) : lm_dim);
     uint32_t n_seg = (uint32_t)(n < (size_t)k_lim ? n : (size_t)k_lim);
     *out_k = n_seg;
     for (uint32_t s = 0; s < n_seg; s++) {
@@ -1224,7 +1225,7 @@ static size_t embed_text_collds(const PulseModel *m, const BtokVocab *btok, int 
         float lsq = 0.0f;
         for (uint32_t j = 0; j < md; j++) {
             float acc = 0.0f;
-            for (size_t t = t0; t < t1; t++) acc += h_seq[t * d + j];
+            for (size_t t = t0; t < t1; t++) acc += h_seq[t * d + off + j];
             float v = acc * inv;
             dst[j] = v;
             lsq += v * v;
@@ -1492,14 +1493,16 @@ static int run_http_server(
             if (n_items <= 0) { items[0][0] = '\0'; n_items = 1; }
             uint32_t max_k = json_extract_u32(body_ptr, "max_k", 16);
             if (max_k < 1) max_k = 1; else if (max_k > 32) max_k = 32;
+            uint32_t lm_off = json_extract_u32(body_ptr, "landmark_offset", 0);
+            if (lm_off >= m->d_model) lm_off = 0;
             uint32_t lm_dim = json_extract_u32(body_ptr, "landmark_dim", 256);
-            if (lm_dim < 16) lm_dim = 16; else if (lm_dim > m->d_model) lm_dim = m->d_model;
+            if (lm_dim < 16) lm_dim = 16; else if (lm_dim > m->d_model - lm_off) lm_dim = m->d_model - lm_off;
             float *lm_buf = (float *)malloc((size_t)max_k * lm_dim * sizeof(float));
             size_t total_toks = 0;
             size_t pos = (size_t)snprintf(resp, RESP_CAP, "{\"object\":\"list\",\"data\":[");
             for (int bi = 0; bi < n_items && pos + 128 < RESP_CAP; bi++) {
                 uint32_t k_out = 0;
-                total_toks += embed_text_collds(m, btok, has_btok, items[bi], state, state_n, vec, lm_buf, max_k, lm_dim, &k_out, scratch, 0.90f);
+                total_toks += embed_text_collds(m, btok, has_btok, items[bi], state, state_n, vec, lm_buf, max_k, lm_dim, lm_off, &k_out, scratch, 0.90f);
                 pos += (size_t)snprintf(resp + pos, RESP_CAP - pos, "%s{\"object\":\"collds\",\"index\":%d,\"embedding\":[", bi ? "," : "", bi);
                 for (uint32_t i = 0; i < m->d_model && pos + 24 < RESP_CAP; i++)
                     pos += (size_t)snprintf(resp + pos, RESP_CAP - pos, "%s%.4f", i ? "," : "", vec[i]);
@@ -1525,17 +1528,19 @@ static int run_http_server(
             if (alpha < 0.0f) alpha = 0.0f; else if (alpha > 1.0f) alpha = 1.0f;
             uint32_t max_k = json_extract_u32(body_ptr, "max_k", 16);
             if (max_k < 1) max_k = 1; else if (max_k > 32) max_k = 32;
+            uint32_t lm_off = json_extract_u32(body_ptr, "landmark_offset", 0);
+            if (lm_off >= m->d_model) lm_off = 0;
             uint32_t lm_dim = json_extract_u32(body_ptr, "landmark_dim", 256);
-            if (lm_dim < 16) lm_dim = 16; else if (lm_dim > m->d_model) lm_dim = m->d_model;
+            if (lm_dim < 16) lm_dim = 16; else if (lm_dim > m->d_model - lm_off) lm_dim = m->d_model - lm_off;
             float *q_sv = (float *)malloc((size_t)m->d_model * sizeof(float));
             float *q_lm = (float *)malloc((size_t)max_k * lm_dim * sizeof(float));
             float *d_lm = (float *)malloc((size_t)max_k * lm_dim * sizeof(float));
             uint32_t qk = 0;
-            size_t total_toks = embed_text_collds(m, btok, has_btok, q_str, state, state_n, q_sv, q_lm, max_k, lm_dim, &qk, scratch, 0.90f);
+            size_t total_toks = embed_text_collds(m, btok, has_btok, q_str, state, state_n, q_sv, q_lm, max_k, lm_dim, lm_off, &qk, scratch, 0.90f);
             int idxs[64]; float hybs[64], sgls[64], mss[64];
             for (int i = 0; i < n_docs; i++) {
                 uint32_t dk = 0;
-                total_toks += embed_text_collds(m, btok, has_btok, items[i], state, state_n, vec, d_lm, max_k, lm_dim, &dk, scratch, 0.90f);
+                total_toks += embed_text_collds(m, btok, has_btok, items[i], state, state_n, vec, d_lm, max_k, lm_dim, lm_off, &dk, scratch, 0.90f);
                 float sdot = 0.0f;
                 for (uint32_t j = 0; j < m->d_model; j++) sdot += q_sv[j] * vec[j];
                 float ms = collds_maxsim_c(q_lm, qk, d_lm, dk, lm_dim);

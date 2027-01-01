@@ -563,7 +563,7 @@ priv fn handle_openai_embeddings(srv: PulseServer, body: str) -> HttpResponse {
 /// `Pulse-ColLDS` contextual landmarks in a single O(N) Bi-Head Tri-LDS v5 pass (zero KV cache, zero extra weights!).
 priv fn handle_collds_embed(srv: PulseServer, body: str) -> HttpResponse {
     let cur = std.json.Cursor.new(body)
-    let parsed: Option<(Vec<str>, str, u64, u64, u64)> = try {
+    let parsed: Option<(Vec<str>, str, u64, u64, u64, u64)> = try {
         let inputs: Vec<str> = []
         if cur.opt_field("input")? is .Some(iv) {
             match iv.kind()? {
@@ -582,16 +582,18 @@ priv fn handle_collds_embed(srv: PulseServer, body: str) -> HttpResponse {
         let max_k = cur.u64_or("max_k", 16)?
         let lm_dim = cur.u64_or("landmark_dim", 256)?
         let req_dim = cur.u64_or("dimensions", 0)?
-        Option<(Vec<str>, str, u64, u64, u64)>.Some((inputs, model_req, max_k, lm_dim, req_dim))
+        let lm_off = cur.u64_or("landmark_offset", 0)?
+        Option<(Vec<str>, str, u64, u64, u64, u64)>.Some((inputs, model_req, max_k, lm_dim, req_dim, lm_off))
     } catch {
-        std.json.Bad { .. } => Option<(Vec<str>, str, u64, u64, u64)>.None
+        std.json.Bad { .. } => Option<(Vec<str>, str, u64, u64, u64, u64)>.None
     }
     let Some(inp) = parsed else {
         return json_err(400, "Invalid collds JSON: expected {\"input\":\"...\" or [\"...\"],\"max_k\":16,\"landmark_dim\":256}")
     }
     let items: Vec<str> = if inp.0.is_empty() { [""] } else { inp.0 }
     let max_k = std.num.min(32u64, std.num.max(1u64, inp.2))
-    let lm_dim = std.num.min(srv.qmodel.cfg.d_model, std.num.max(16u64, inp.3))
+    let lm_off = if inp.5 < srv.qmodel.cfg.d_model { inp.5 } else { 0u64 }
+    let lm_dim = std.num.min(srv.qmodel.cfg.d_model - lm_off, std.num.max(16u64, inp.3))
     let total_toks: u64 = 0
     let out = std.bytes.Bytes.with_capacity(items.len() * 4096 + 256)
     out.push_str("{\"object\":\"list\",\"data\":[")
@@ -599,7 +601,7 @@ priv fn handle_collds_embed(srv: PulseServer, body: str) -> HttpResponse {
         if idx > 0 { out.push_byte(',') }
         let pids = encode_text(srv, items[idx])
         total_toks += pids.len()
-        let col = pulsenet.model.embed_collds_ternary(srv.qmodel, pids, 0.90f32, max_k, lm_dim)
+        let col = pulsenet.model.embed_collds_ternary(srv.qmodel, pids, 0.90f32, max_k, lm_dim, lm_off)
         let out_dim = if inp.4 > 0 && inp.4 < col.single_vec.len() { inp.4 } else { col.single_vec.len() }
         let svec: Vec<f32> = Vec.with_capacity(out_dim)
         let sq: f32 = 0.0f32
@@ -650,7 +652,7 @@ priv fn handle_collds_embed(srv: PulseServer, body: str) -> HttpResponse {
 /// using `alpha * dot(q_single, d_single) + (1 - alpha) * MaxSim(q_landmarks, d_landmarks)` and returns ranked results!
 priv fn handle_collds_score(srv: PulseServer, body: str) -> HttpResponse {
     let cur = std.json.Cursor.new(body)
-    let parsed: Option<(str, Vec<str>, f32, u64, u64)> = try {
+    let parsed: Option<(str, Vec<str>, f32, u64, u64, u64)> = try {
         let query = cur.str_or("query", "")?
         let docs: Vec<str> = []
         if cur.opt_field("documents")? is .Some(dv) {
@@ -669,18 +671,20 @@ priv fn handle_collds_score(srv: PulseServer, body: str) -> HttpResponse {
         let alpha = cur.f64_or("alpha", 0.40)?.to_f32()
         let max_k = cur.u64_or("max_k", 16)?
         let lm_dim = cur.u64_or("landmark_dim", 256)?
-        Option<(str, Vec<str>, f32, u64, u64)>.Some((query, docs, alpha, max_k, lm_dim))
+        let lm_off = cur.u64_or("landmark_offset", 0)?
+        Option<(str, Vec<str>, f32, u64, u64, u64)>.Some((query, docs, alpha, max_k, lm_dim, lm_off))
     } catch {
-        std.json.Bad { .. } => Option<(str, Vec<str>, f32, u64, u64)>.None
+        std.json.Bad { .. } => Option<(str, Vec<str>, f32, u64, u64, u64)>.None
     }
     let Some(inp) = parsed else {
         return json_err(400, "Invalid collds/score JSON: expected {\"query\":\"...\",\"documents\":[\"...\"],\"alpha\":0.4}")
     }
     let alpha = if inp.2 < 0.0f32 { 0.0f32 } else if inp.2 > 1.0f32 { 1.0f32 } else { inp.2 }
     let max_k = std.num.min(32u64, std.num.max(1u64, inp.3))
-    let lm_dim = std.num.min(srv.qmodel.cfg.d_model, std.num.max(16u64, inp.4))
+    let lm_off = if inp.5 < srv.qmodel.cfg.d_model { inp.5 } else { 0u64 }
+    let lm_dim = std.num.min(srv.qmodel.cfg.d_model - lm_off, std.num.max(16u64, inp.4))
     let q_toks = encode_text(srv, inp.0)
-    let q_col = pulsenet.model.embed_collds_ternary(srv.qmodel, q_toks, 0.90f32, max_k, lm_dim)
+    let q_col = pulsenet.model.embed_collds_ternary(srv.qmodel, q_toks, 0.90f32, max_k, lm_dim, lm_off)
     let n_docs = inp.1.len()
     let idxs: Vec<u64> = Vec.with_capacity(n_docs)
     let hybrids: Vec<f32> = Vec.with_capacity(n_docs)
@@ -690,7 +694,7 @@ priv fn handle_collds_score(srv: PulseServer, body: str) -> HttpResponse {
     for i in 0..n_docs {
         let d_toks = encode_text(srv, inp.1[i])
         total_toks += d_toks.len()
-        let d_col = pulsenet.model.embed_collds_ternary(srv.qmodel, d_toks, 0.90f32, max_k, lm_dim)
+        let d_col = pulsenet.model.embed_collds_ternary(srv.qmodel, d_toks, 0.90f32, max_k, lm_dim, lm_off)
         let sn = std.num.min(q_col.single_vec.len(), d_col.single_vec.len())
         let sdot: f32 = 0.0f32
         for k in 0..sn { sdot += q_col.single_vec[k] * d_col.single_vec[k] }
