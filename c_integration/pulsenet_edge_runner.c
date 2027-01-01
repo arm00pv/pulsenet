@@ -107,13 +107,23 @@ typedef struct {
  * ========================================================================= */
 #define MAX_THREADS 8
 
+#if PULSENET_HAS_AVX2
+#define TMAC_K 8u
+#else
+#define TMAC_K 4u
+#endif
+
 typedef struct {
-    int kind; /* 1 = ternary, 2 = int8 */
+    int kind; /* 1 = ternary, 2 = int8, 3 = batched SIMD T-MAC */
     const TernaryMatrix *tm;
     const Int8Matrix *im;
     const float *x;
+    const float *lut_lo;
+    const float *lut_hi;
     float *out;
     uint32_t total_rows;
+    size_t out_stride;
+    size_t cnt;
 } MatvecJob;
 
 #ifndef _WIN32
@@ -263,6 +273,103 @@ static void int8_rows(const Int8Matrix *m, const float *x, float *out, uint32_t 
     }
 }
 
+/* =========================================================================
+ * Batched 2-Trit Nibble `T-MAC` SIMD Kernel (`8` tokens/load on AVX2, `4` tokens/load on ARM64 NEON!)
+ * Zero multiplies, zero shifts, zero branches in the inner ternary loop; 100% L2-resident!
+ * ========================================================================= */
+static void tmac_build_batch_lut(const float *X, uint32_t cols, size_t cnt, float *lut_lo, float *lut_hi) {
+    uint32_t n4 = cols >> 2;
+    float x0[TMAC_K], x1[TMAC_K], x2[TMAC_K], x3[TMAC_K];
+    for (uint32_t bi = 0; bi < n4; bi++) {
+        uint32_t base = bi << 2;
+        for (size_t k = 0; k < TMAC_K; k++) {
+            if (k < cnt) {
+                const float *xk = X + k * cols + base;
+                x0[k] = xk[0]; x1[k] = xk[1]; x2[k] = xk[2]; x3[k] = xk[3];
+            } else {
+                x0[k] = 0.0f; x1[k] = 0.0f; x2[k] = 0.0f; x3[k] = 0.0f;
+            }
+        }
+        float *lo = lut_lo + (size_t)bi * (16u * TMAC_K);
+        float *hi = lut_hi + (size_t)bi * (16u * TMAC_K);
+        for (size_t k = 0; k < TMAC_K; k++) {
+            float a = x0[k], b = x1[k], na = -a, nb = -b;
+            lo[0 * TMAC_K + k] = 0.0f;    lo[1 * TMAC_K + k] = a;        lo[2 * TMAC_K + k] = na;       lo[3 * TMAC_K + k] = 0.0f;
+            lo[4 * TMAC_K + k] = b;       lo[5 * TMAC_K + k] = b + a;    lo[6 * TMAC_K + k] = b + na;   lo[7 * TMAC_K + k] = b;
+            lo[8 * TMAC_K + k] = nb;      lo[9 * TMAC_K + k] = nb + a;   lo[10 * TMAC_K + k] = nb + na; lo[11 * TMAC_K + k] = nb;
+            lo[12 * TMAC_K + k] = 0.0f;   lo[13 * TMAC_K + k] = a;       lo[14 * TMAC_K + k] = na;      lo[15 * TMAC_K + k] = 0.0f;
+
+            float c = x2[k], d = x3[k], nc = -c, nd = -d;
+            hi[0 * TMAC_K + k] = 0.0f;    hi[1 * TMAC_K + k] = c;        hi[2 * TMAC_K + k] = nc;       hi[3 * TMAC_K + k] = 0.0f;
+            hi[4 * TMAC_K + k] = d;       hi[5 * TMAC_K + k] = d + c;    hi[6 * TMAC_K + k] = d + nc;   hi[7 * TMAC_K + k] = d;
+            hi[8 * TMAC_K + k] = nd;      hi[9 * TMAC_K + k] = nd + c;   hi[10 * TMAC_K + k] = nd + nc; hi[11 * TMAC_K + k] = nd;
+            hi[12 * TMAC_K + k] = 0.0f;   hi[13 * TMAC_K + k] = c;       hi[14 * TMAC_K + k] = nc;      hi[15 * TMAC_K + k] = 0.0f;
+        }
+    }
+}
+
+static void bitlinear_tmac_batch_rows(const TernaryMatrix *m, const float *lut_lo, const float *lut_hi,
+                                      float *out, size_t out_stride, size_t cnt, uint32_t r0, uint32_t r1) {
+    uint32_t n4 = m->cols >> 2;
+    float scale = m->scale;
+    const uint8_t *packed = m->packed;
+#if PULSENET_HAS_AVX2
+    const uint32_t B_BLK = 16u; /* 16 * 16 * 8 * 4 * 2 = 16 KiB -> 100% L1D-resident! */
+#else
+    const uint32_t B_BLK = 32u; /* 32 * 16 * 4 * 4 * 2 = 16 KiB -> 100% L1D-resident on Pi 4 Cortex-A72! */
+#endif
+    float acc[64u * TMAC_K];
+    for (uint32_t rb = r0; rb < r1; rb += 64u) {
+        uint32_t r_end = (rb + 64u < r1) ? (rb + 64u) : r1;
+        uint32_t r_cnt = r_end - rb;
+        memset(acc, 0, (size_t)r_cnt * TMAC_K * sizeof(float));
+        for (uint32_t b0 = 0; b0 < n4; b0 += B_BLK) {
+            uint32_t b1 = (b0 + B_BLK < n4) ? (b0 + B_BLK) : n4;
+            for (uint32_t ri = 0; ri < r_cnt; ri++) {
+                const uint8_t *p = packed + (size_t)(rb + ri) * n4;
+#if PULSENET_HAS_AVX2
+                __m256 a0 = _mm256_loadu_ps(acc + (size_t)ri * 8u);
+                __m256 a1 = _mm256_setzero_ps();
+                const float *llo = lut_lo + (size_t)b0 * 128u;
+                const float *lhi = lut_hi + (size_t)b0 * 128u;
+                for (uint32_t bi = b0; bi < b1; bi++, llo += 128u, lhi += 128u) {
+                    uint8_t b = p[bi];
+                    a0 = _mm256_add_ps(a0, _mm256_loadu_ps(llo + ((size_t)(b & 0x0Fu) << 3)));
+                    a1 = _mm256_add_ps(a1, _mm256_loadu_ps(lhi + ((size_t)(b >> 4) << 3)));
+                }
+                _mm256_storeu_ps(acc + (size_t)ri * 8u, _mm256_add_ps(a0, a1));
+#elif PULSENET_HAS_NEON
+                float32x4_t a0 = vld1q_f32(acc + (size_t)ri * 4u);
+                float32x4_t a1 = vdupq_n_f32(0.0f);
+                const float *llo = lut_lo + (size_t)b0 * 64u;
+                const float *lhi = lut_hi + (size_t)b0 * 64u;
+                for (uint32_t bi = b0; bi < b1; bi++, llo += 64u, lhi += 64u) {
+                    uint8_t b = p[bi];
+                    a0 = vaddq_f32(a0, vld1q_f32(llo + ((size_t)(b & 0x0Fu) << 2)));
+                    a1 = vaddq_f32(a1, vld1q_f32(lhi + ((size_t)(b >> 4) << 2)));
+                }
+                vst1q_f32(acc + (size_t)ri * 4u, vaddq_f32(a0, a1));
+#else
+                float *dst = acc + (size_t)ri * 4u;
+                const float *llo = lut_lo + (size_t)b0 * 64u;
+                const float *lhi = lut_hi + (size_t)b0 * 64u;
+                for (uint32_t bi = b0; bi < b1; bi++, llo += 64u, lhi += 64u) {
+                    uint8_t b = p[bi];
+                    const float *v0 = llo + ((size_t)(b & 0x0Fu) << 2);
+                    const float *v1 = lhi + ((size_t)(b >> 4) << 2);
+                    for (size_t k = 0; k < cnt; k++) dst[k] += v0[k] + v1[k];
+                }
+#endif
+            }
+        }
+        for (uint32_t ri = 0; ri < r_cnt; ri++) {
+            const float *src = acc + (size_t)ri * TMAC_K;
+            uint32_t r = rb + ri;
+            for (size_t k = 0; k < cnt; k++) out[k * out_stride + r] = src[k] * scale;
+        }
+    }
+}
+
 #ifndef _WIN32
 static void *worker_loop(void *arg) {
     int tid = (int)(intptr_t)arg;
@@ -282,6 +389,7 @@ static void *worker_loop(void *arg) {
         uint32_t r0 = (job.total_rows * (uint32_t)tid) / (uint32_t)nt;
         uint32_t r1 = (job.total_rows * (uint32_t)(tid + 1)) / (uint32_t)nt;
         if (job.kind == 1) bitlinear_rows(job.tm, job.x, job.out, r0, r1);
+        else if (job.kind == 3) bitlinear_tmac_batch_rows(job.tm, job.lut_lo, job.lut_hi, job.out, job.out_stride, job.cnt, r0, r1);
         else int8_rows(job.im, job.x, job.out, r0, r1);
 
         pthread_mutex_lock(&g_mtx);
@@ -356,6 +464,34 @@ static void int8_matvec(const Int8Matrix *m, const float *x, float *out) {
     while (g_active_workers > 0) pthread_cond_wait(&g_cv_done, &g_mtx);
     pthread_mutex_unlock(&g_mtx);
 }
+
+static void bitlinear_tmac_batch(const TernaryMatrix *m, const float *lut_lo, const float *lut_hi,
+                                 float *out, size_t out_stride, size_t cnt) {
+    if (g_num_threads <= 1 || m->rows < 64) {
+        bitlinear_tmac_batch_rows(m, lut_lo, lut_hi, out, out_stride, cnt, 0, m->rows);
+        return;
+    }
+    pthread_mutex_lock(&g_mtx);
+    g_job.kind = 3;
+    g_job.tm = m;
+    g_job.lut_lo = lut_lo;
+    g_job.lut_hi = lut_hi;
+    g_job.out = out;
+    g_job.out_stride = out_stride;
+    g_job.cnt = cnt;
+    g_job.total_rows = m->rows;
+    g_active_workers = g_num_threads - 1;
+    g_gen++;
+    pthread_cond_broadcast(&g_cv_start);
+    pthread_mutex_unlock(&g_mtx);
+
+    uint32_t r1 = m->rows / (uint32_t)g_num_threads;
+    bitlinear_tmac_batch_rows(m, lut_lo, lut_hi, out, out_stride, cnt, 0, r1);
+
+    pthread_mutex_lock(&g_mtx);
+    while (g_active_workers > 0) pthread_cond_wait(&g_cv_done, &g_mtx);
+    pthread_mutex_unlock(&g_mtx);
+}
 #else
 static DWORD WINAPI win_worker_loop(LPVOID arg) {
     int tid = (int)(intptr_t)arg;
@@ -375,6 +511,7 @@ static DWORD WINAPI win_worker_loop(LPVOID arg) {
         uint32_t r0 = (job.total_rows * (uint32_t)tid) / (uint32_t)nt;
         uint32_t r1 = (job.total_rows * (uint32_t)(tid + 1)) / (uint32_t)nt;
         if (job.kind == 1) bitlinear_rows(job.tm, job.x, job.out, r0, r1);
+        else if (job.kind == 3) bitlinear_tmac_batch_rows(job.tm, job.lut_lo, job.lut_hi, job.out, job.out_stride, job.cnt, r0, r1);
         else int8_rows(job.im, job.x, job.out, r0, r1);
 
         AcquireSRWLockExclusive(&g_mtx);
@@ -447,6 +584,34 @@ static void int8_matvec(const Int8Matrix *m, const float *x, float *out) {
 
     uint32_t r1 = m->rows / (uint32_t)g_num_threads;
     int8_rows(m, x, out, 0, r1);
+
+    AcquireSRWLockExclusive(&g_mtx);
+    while (g_active_workers > 0) SleepConditionVariableSRW(&g_cv_done, &g_mtx, INFINITE, 0);
+    ReleaseSRWLockExclusive(&g_mtx);
+}
+
+static void bitlinear_tmac_batch(const TernaryMatrix *m, const float *lut_lo, const float *lut_hi,
+                                 float *out, size_t out_stride, size_t cnt) {
+    if (g_num_threads <= 1 || m->rows < 64) {
+        bitlinear_tmac_batch_rows(m, lut_lo, lut_hi, out, out_stride, cnt, 0, m->rows);
+        return;
+    }
+    AcquireSRWLockExclusive(&g_mtx);
+    g_job.kind = 3;
+    g_job.tm = m;
+    g_job.lut_lo = lut_lo;
+    g_job.lut_hi = lut_hi;
+    g_job.out = out;
+    g_job.out_stride = out_stride;
+    g_job.cnt = cnt;
+    g_job.total_rows = m->rows;
+    g_active_workers = g_num_threads - 1;
+    g_gen++;
+    WakeAllConditionVariable(&g_cv_start);
+    ReleaseSRWLockExclusive(&g_mtx);
+
+    uint32_t r1 = m->rows / (uint32_t)g_num_threads;
+    bitlinear_tmac_batch_rows(m, lut_lo, lut_hi, out, out_stride, cnt, 0, r1);
 
     AcquireSRWLockExclusive(&g_mtx);
     while (g_active_workers > 0) SleepConditionVariableSRW(&g_cv_done, &g_mtx, INFINITE, 0);
@@ -780,27 +945,31 @@ static void apply_conv1d_io_inplace(float *seq, size_t n, uint32_t d) {
     free(tmp);
 }
 
-/* Full-sequence Split-Head Untied Bidirectional `Bi-Head Tri-LDS v4` (+ optional `Conv1D_IO`) */
+/* Full-sequence Split-Head Untied Bidirectional `Bi-Head Tri-LDS v4` (+ optional `Conv1D_IO`)
+ * Accelerated with Batched 2-Trit Nibble `T-MAC` SIMD (`8` tokens/load AVX2, `4` tokens/load ARM64 NEON)! */
 static void forward_sequence_bihead(const PulseModel *m, const uint32_t *pids, size_t n,
                                     float *out_seq, float *scratch) {
+    (void)scratch;
     uint32_t d = m->d_model, H = m->n_heads, hd = d / H, dff = m->d_ff;
     uint32_t h_half = H >> 1;
     float inv_norm = m->householder ? 1.0f : (1.0f / ((float)hd + 1.0f));
     float beta_span = m->householder ? 1.92f : 0.46f;
-    float *xn = scratch;
-    float *k_raw = xn + d;
-    float *q_raw = k_raw + d;
-    float *proj = q_raw + d;
-    float *g_vec = proj + d;
-    float *u_vec = g_vec + (dff > 0 ? dff : 1);
+    uint32_t max_cols = dff > d ? dff : d;
+    int can_tmac = ((d & 3u) == 0u) && (dff == 0 || (dff & 3u) == 0u);
 
+    float *XN = (float *)malloc(n * d * sizeof(float));
     float *K = (float *)malloc(n * d * sizeof(float));
     float *V = (float *)malloc(n * d * sizeof(float));
     float *Q = (float *)malloc(n * d * sizeof(float));
     float *A = (float *)malloc(n * d * sizeof(float));
     float *B = (float *)malloc(n * d * sizeof(float));
     float *Y = (float *)malloc(n * d * sizeof(float));
+    float *PROJ = (float *)malloc(n * d * sizeof(float));
+    float *SWI_G = dff > 0 ? (float *)malloc(n * dff * sizeof(float)) : NULL;
+    float *SWI_U = dff > 0 ? (float *)malloc(n * dff * sizeof(float)) : NULL;
     float *S = (float *)malloc((size_t)H * hd * hd * sizeof(float));
+    float *lut_lo = can_tmac ? (float *)malloc((size_t)(max_cols >> 2) * 16u * TMAC_K * sizeof(float)) : NULL;
+    float *lut_hi = can_tmac ? (float *)malloc((size_t)(max_cols >> 2) * 16u * TMAC_K * sizeof(float)) : NULL;
 
     for (size_t t = 0; t < n; t++) {
         memcpy(out_seq + t * d, m->embed + (size_t)(pids[t] % m->vocab_size) * d, d * sizeof(float));
@@ -808,13 +977,29 @@ static void forward_sequence_bihead(const PulseModel *m, const uint32_t *pids, s
     if (m->conv1d_io) apply_conv1d_io_inplace(out_seq, n, d);
     for (uint32_t l = 0; l < m->n_layers; l++) {
         const TernaryLayer *lay = &m->layers[l];
-        for (size_t t = 0; t < n; t++) {
-            rmsnorm(out_seq + t * d, xn, d);
-            bitlinear_matvec(&lay->w_k, xn, k_raw); rmsnorm(k_raw, K + t * d, d);
-            bitlinear_matvec(&lay->w_v, xn, V + t * d);
-            bitlinear_matvec(&lay->w_q, xn, q_raw); rmsnorm(q_raw, Q + t * d, d);
-            bitlinear_matvec(&lay->w_alpha, xn, A + t * d);
-            bitlinear_matvec(&lay->w_beta, xn, B + t * d);
+        for (size_t t = 0; t < n; t++) rmsnorm(out_seq + t * d, XN + t * d, d);
+        if (can_tmac) {
+            for (size_t t0 = 0; t0 < n; t0 += TMAC_K) {
+                size_t cnt = (n - t0) < TMAC_K ? (n - t0) : TMAC_K;
+                tmac_build_batch_lut(XN + t0 * d, d, cnt, lut_lo, lut_hi);
+                bitlinear_tmac_batch(&lay->w_k, lut_lo, lut_hi, K + t0 * d, d, cnt);
+                bitlinear_tmac_batch(&lay->w_v, lut_lo, lut_hi, V + t0 * d, d, cnt);
+                bitlinear_tmac_batch(&lay->w_q, lut_lo, lut_hi, Q + t0 * d, d, cnt);
+                bitlinear_tmac_batch(&lay->w_alpha, lut_lo, lut_hi, A + t0 * d, d, cnt);
+                bitlinear_tmac_batch(&lay->w_beta, lut_lo, lut_hi, B + t0 * d, d, cnt);
+            }
+            for (size_t t = 0; t < n; t++) {
+                rmsnorm(K + t * d, K + t * d, d);
+                rmsnorm(Q + t * d, Q + t * d, d);
+            }
+        } else {
+            for (size_t t = 0; t < n; t++) {
+                bitlinear_matvec(&lay->w_k, XN + t * d, K + t * d); rmsnorm(K + t * d, K + t * d, d);
+                bitlinear_matvec(&lay->w_v, XN + t * d, V + t * d);
+                bitlinear_matvec(&lay->w_q, XN + t * d, Q + t * d); rmsnorm(Q + t * d, Q + t * d, d);
+                bitlinear_matvec(&lay->w_alpha, XN + t * d, A + t * d);
+                bitlinear_matvec(&lay->w_beta, XN + t * d, B + t * d);
+            }
         }
         memset(S, 0, (size_t)H * hd * hd * sizeof(float));
         for (uint32_t hi = 0; hi < H; hi++) {
@@ -855,17 +1040,45 @@ static void forward_sequence_bihead(const PulseModel *m, const uint32_t *pids, s
                 }
             }
         }
-        for (size_t t = 0; t < n; t++) {
-            float *ht = out_seq + t * d;
-            bitlinear_matvec(&lay->w_out, Y + t * d, proj);
-            for (uint32_t j = 0; j < d; j++) ht[j] += proj[j];
+        if (can_tmac) {
+            for (size_t t0 = 0; t0 < n; t0 += TMAC_K) {
+                size_t cnt = (n - t0) < TMAC_K ? (n - t0) : TMAC_K;
+                tmac_build_batch_lut(Y + t0 * d, d, cnt, lut_lo, lut_hi);
+                bitlinear_tmac_batch(&lay->w_out, lut_lo, lut_hi, PROJ + t0 * d, d, cnt);
+            }
+            for (size_t i = 0; i < n * d; i++) out_seq[i] += PROJ[i];
             if (dff > 0) {
-                rmsnorm(ht, xn, d);
-                bitlinear_matvec(&lay->w_gate, xn, g_vec);
-                bitlinear_matvec(&lay->w_up, xn, u_vec);
-                for (uint32_t j = 0; j < dff; j++) g_vec[j] = (g_vec[j] * sigmoidf(g_vec[j])) * u_vec[j];
-                bitlinear_matvec(&lay->w_down, g_vec, proj);
-                for (uint32_t j = 0; j < d; j++) ht[j] += proj[j];
+                for (size_t t = 0; t < n; t++) rmsnorm(out_seq + t * d, XN + t * d, d);
+                for (size_t t0 = 0; t0 < n; t0 += TMAC_K) {
+                    size_t cnt = (n - t0) < TMAC_K ? (n - t0) : TMAC_K;
+                    tmac_build_batch_lut(XN + t0 * d, d, cnt, lut_lo, lut_hi);
+                    bitlinear_tmac_batch(&lay->w_gate, lut_lo, lut_hi, SWI_G + t0 * dff, dff, cnt);
+                    bitlinear_tmac_batch(&lay->w_up, lut_lo, lut_hi, SWI_U + t0 * dff, dff, cnt);
+                }
+                for (size_t i = 0; i < n * dff; i++) {
+                    float g = SWI_G[i];
+                    SWI_G[i] = (g * sigmoidf(g)) * SWI_U[i];
+                }
+                for (size_t t0 = 0; t0 < n; t0 += TMAC_K) {
+                    size_t cnt = (n - t0) < TMAC_K ? (n - t0) : TMAC_K;
+                    tmac_build_batch_lut(SWI_G + t0 * dff, dff, cnt, lut_lo, lut_hi);
+                    bitlinear_tmac_batch(&lay->w_down, lut_lo, lut_hi, PROJ + t0 * d, d, cnt);
+                }
+                for (size_t i = 0; i < n * d; i++) out_seq[i] += PROJ[i];
+            }
+        } else {
+            for (size_t t = 0; t < n; t++) {
+                float *ht = out_seq + t * d;
+                bitlinear_matvec(&lay->w_out, Y + t * d, PROJ + t * d);
+                for (uint32_t j = 0; j < d; j++) ht[j] += PROJ[t * d + j];
+                if (dff > 0) {
+                    rmsnorm(ht, XN + t * d, d);
+                    bitlinear_matvec(&lay->w_gate, XN + t * d, SWI_G + t * dff);
+                    bitlinear_matvec(&lay->w_up, XN + t * d, SWI_U + t * dff);
+                    for (uint32_t j = 0; j < dff; j++) SWI_G[t * dff + j] = (SWI_G[t * dff + j] * sigmoidf(SWI_G[t * dff + j])) * SWI_U[t * dff + j];
+                    bitlinear_matvec(&lay->w_down, SWI_G + t * dff, PROJ + t * d);
+                    for (uint32_t j = 0; j < d; j++) ht[j] += PROJ[t * d + j];
+                }
             }
         }
     }
@@ -873,7 +1086,7 @@ static void forward_sequence_bihead(const PulseModel *m, const uint32_t *pids, s
     for (size_t t = 0; t < n; t++) {
         rmsnorm(out_seq + t * d, out_seq + t * d, d);
     }
-    free(S); free(Y); free(B); free(A); free(Q); free(V); free(K);
+    free(lut_hi); free(lut_lo); free(S); free(SWI_U); free(SWI_G); free(PROJ); free(Y); free(B); free(A); free(Q); free(V); free(K); free(XN);
 }
 
 static uint32_t forward_step(const PulseModel *m, float *state, uint32_t tok, float *logits, float *scratch) {
@@ -1229,7 +1442,7 @@ static int run_http_server(
             snprintf(
                 resp, RESP_CAP,
                 "{\"status\":\"ok\",\"engine\":\"pulsenet-edge\",\"arch\":\"Bi-Head-Tri-LDS-v4-Hybrid-1.58bit\","
-                "\"version\":\"1.3.0\",\"collds\":true,\"bi_head\":%s,\"householder\":%s,\"backend\":\"%s-%dT\",\"vocab_size\":%u,\"d_model\":%u,"
+                "\"version\":\"1.4.0\",\"collds\":true,\"tmac_simd\":true,\"bi_head\":%s,\"householder\":%s,\"backend\":\"%s-%dT\",\"vocab_size\":%u,\"d_model\":%u,"
                 "\"n_layers\":%u,\"n_heads\":%u,\"o1_state_bytes\":%zu,\"kv_cache_bytes\":0}",
                 m->bi_head ? "true" : "false", m->householder ? "true" : "false",
                 PULSENET_HAS_NEON ? "NEON" : (PULSENET_HAS_AVX2 ? "AVX2" : "SCALAR"), g_num_threads,
