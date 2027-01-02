@@ -699,7 +699,7 @@ priv fn handle_collds_score(srv: PulseServer, body: str) -> HttpResponse {
         let sdot: f32 = 0.0f32
         for k in 0..sn { sdot += q_col.single_vec[k] * d_col.single_vec[k] }
         let ms = pulsenet.model.collds_maxsim(q_col.landmarks, d_col.landmarks)
-        let hyb = alpha * sdot + (1.0f32 - alpha) * ms
+        let hyb = pulsenet.model.collds_hybrid_score(q_col, d_col, alpha)
         idxs.push(i)
         hybrids.push(hyb)
         singles.push(sdot)

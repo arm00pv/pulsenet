@@ -669,7 +669,10 @@ pub fn load_wav_logmel_3ch(path: str) -> Tensor3D needs { std.sys.Fs } fails { O
             wav.push(mono[i0] * (1.0f32 - f) + mono[i1] * f)
         }
     }
-    while wav.len() < need { wav.push(0.0f32) }
+    if wav.len() < need {
+        wav.reserve(need - wav.len())
+        while wav.len() < need { wav.push(0.0f32) }
+    }
 
     // Precompute Hann(1024), FFT twiddles, and 64-band Mel filterbank
     let pi = 3.14159265358979323846
