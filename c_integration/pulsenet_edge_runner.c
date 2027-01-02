@@ -77,6 +77,7 @@ typedef struct {
 typedef struct {
     TernaryMatrix w_k, w_v, w_q, w_alpha, w_beta, w_out;
     TernaryMatrix w_gate, w_up, w_down;
+    float *w_conv; /* Optional Tri-LDS v5 (flags & 8u): [3 * d_model] */
 } TernaryLayer;
 
 typedef struct {
@@ -84,8 +85,10 @@ typedef struct {
     int householder;
     int bi_head;
     int conv1d_io;
+    int use_v5;
     float *embed;
     TernaryLayer *layers;
+    float *q_pool; /* Optional Tri-LDS v5 (flags & 8u): [d_model] */
     Int8Matrix lm_head;
     float *lm_bias;
 } PulseModel;
@@ -803,6 +806,8 @@ static int load_pnet(const char *path, PulseModel *m) {
     m->householder = ((flags & 1u) != 0u) ? 1 : 0;
     m->bi_head = ((flags & 2u) != 0u) ? 1 : 0;
     m->conv1d_io = ((flags & 4u) != 0u) ? 1 : 0;
+    m->use_v5 = ((flags & 8u) != 0u) ? 1 : 0;
+    m->q_pool = NULL;
     int int8_embed = ((flags & 16u) != 0u) ? 1 : 0;
 
     size_t emb_n = (size_t)m->vocab_size * m->d_model;
@@ -835,6 +840,16 @@ static int load_pnet(const char *path, PulseModel *m) {
             m->layers[l].w_up = rd_tmat(buf, &pos);
             m->layers[l].w_down = rd_tmat(buf, &pos);
         }
+        m->layers[l].w_conv = NULL;
+    }
+    if (m->use_v5) {
+        size_t clen = (size_t)3 * m->d_model;
+        for (uint32_t l = 0; l < m->n_layers; l++) {
+            m->layers[l].w_conv = (float *)malloc(clen * sizeof(float));
+            for (size_t i = 0; i < clen; i++) m->layers[l].w_conv[i] = rd_f32(buf, &pos);
+        }
+        m->q_pool = (float *)malloc((size_t)m->d_model * sizeof(float));
+        for (uint32_t i = 0; i < m->d_model; i++) m->q_pool[i] = rd_f32(buf, &pos);
     }
     m->lm_head = rd_i8mat(buf, &pos);
     m->lm_bias = (float *)malloc((size_t)m->vocab_size * sizeof(float));
@@ -945,7 +960,78 @@ static void apply_conv1d_io_inplace(float *seq, size_t n, uint32_t d) {
     free(tmp);
 }
 
-/* Full-sequence Split-Head Untied Bidirectional `Bi-Head Tri-LDS v4` (+ optional `Conv1D_IO`)
+static void apply_shortconv3_inplace(float *xn, const float *wconv, size_t n, uint32_t d) {
+    float *tmp = (float *)malloc(n * d * sizeof(float));
+    const float *w0 = wconv;
+    const float *w1 = wconv + d;
+    const float *w2 = wconv + (size_t)2 * d;
+    for (size_t t = 0; t < n; t++) {
+        const float *cur = xn + t * d;
+        const float *prv = (t > 0) ? (xn + (t - 1) * d) : NULL;
+        const float *nxt = (t + 1 < n) ? (xn + (t + 1) * d) : NULL;
+        float *dst = tmp + t * d;
+        for (uint32_t j = 0; j < d; j++) {
+            float v = (1.0f + w1[j]) * cur[j];
+            if (prv) v += w0[j] * prv[j];
+            if (nxt) v += w2[j] * nxt[j];
+            dst[j] = v;
+        }
+    }
+    memcpy(xn, tmp, n * d * sizeof(float));
+    free(tmp);
+}
+
+static void pool_v5_attn_4band_l2(const float *h_seq, const float *q_pool, size_t n, uint32_t d,
+                                  float pool_mean_w, float *out_vec) {
+    const uint32_t blo[4] = {0u, 128u, 256u, 512u};
+    const uint32_t bhi[4] = {128u, 256u, 512u, 768u};
+    const float isq[4] = {0.0883883476f, 0.0883883476f, 0.0625f, 0.0625f};
+    float *alpha = (float *)malloc((size_t)4 * n * sizeof(float));
+    for (int k = 0; k < 4; k++) {
+        uint32_t lo = blo[k], hi = (bhi[k] <= d) ? bhi[k] : d;
+        float *ak = alpha + (size_t)k * n;
+        float mx = -1e30f;
+        for (size_t t = 0; t < n; t++) {
+            const float *ht = h_seq + t * d;
+            float dot = 0.0f;
+            for (uint32_t j = lo; j < hi; j++) dot += ht[j] * q_pool[j];
+            float lg = dot * isq[k];
+            ak[t] = lg;
+            if (lg > mx) mx = lg;
+        }
+        float sum = 0.0f;
+        for (size_t t = 0; t < n; t++) {
+            float e = expf(ak[t] - mx);
+            ak[t] = e;
+            sum += e;
+        }
+        float inv_s = 1.0f / (sum + 1e-12f);
+        for (size_t t = 0; t < n; t++) ak[t] *= inv_s;
+    }
+    float mw = pool_mean_w < 0.0f ? 0.0f : (pool_mean_w > 1.0f ? 1.0f : pool_mean_w);
+    float xw = 1.0f - mw;
+    float sq = 0.0f;
+    for (uint32_t j = 0; j < d; j++) {
+        int k = (j < 128u) ? 0 : ((j < 256u) ? 1 : ((j < 512u) ? 2 : 3));
+        const float *ak = alpha + (size_t)k * n;
+        float acc = 0.0f, mx = -1e30f;
+        for (size_t t = 0; t < n; t++) {
+            float v = h_seq[t * d + j];
+            acc += ak[t] * v;
+            if (v > mx) mx = v;
+        }
+        float val = mw * acc + xw * mx;
+        out_vec[j] = val;
+        sq += val * val;
+    }
+    free(alpha);
+    if (sq > 1e-12f) {
+        float inv_norm = 1.0f / sqrtf(sq + 1e-8f);
+        for (uint32_t j = 0; j < d; j++) out_vec[j] *= inv_norm;
+    }
+}
+
+/* Full-sequence Split-Head Untied Bidirectional `Bi-Head Tri-LDS v4/v5` (+ optional `Conv1D_IO` / `k=3 short-conv`)
  * Accelerated with Batched 2-Trit Nibble `T-MAC` SIMD (`8` tokens/load AVX2, `4` tokens/load ARM64 NEON)! */
 static void forward_sequence_bihead(const PulseModel *m, const uint32_t *pids, size_t n,
                                     float *out_seq, float *scratch) {
@@ -978,6 +1064,7 @@ static void forward_sequence_bihead(const PulseModel *m, const uint32_t *pids, s
     for (uint32_t l = 0; l < m->n_layers; l++) {
         const TernaryLayer *lay = &m->layers[l];
         for (size_t t = 0; t < n; t++) rmsnorm(out_seq + t * d, XN + t * d, d);
+        if (m->use_v5 && lay->w_conv) apply_shortconv3_inplace(XN, lay->w_conv, n, d);
         if (can_tmac) {
             for (size_t t0 = 0; t0 < n; t0 += TMAC_K) {
                 size_t cnt = (n - t0) < TMAC_K ? (n - t0) : TMAC_K;
@@ -1116,9 +1203,16 @@ static size_t embed_text_vec(const PulseModel *m, const BtokVocab *btok, int has
     float *max_acc = (float *)malloc(m->d_model * sizeof(float));
     for (uint32_t j = 0; j < m->d_model; j++) max_acc[j] = -1e30f;
 
-    if (m->bi_head || m->conv1d_io) {
+    if (m->bi_head || m->conv1d_io || m->use_v5) {
         float *h_seq = (float *)malloc(n * m->d_model * sizeof(float));
         forward_sequence_bihead(m, pids, n, h_seq, scratch);
+        if (m->use_v5 && m->q_pool) {
+            pool_v5_attn_4band_l2(h_seq, m->q_pool, n, m->d_model, pool_mean_w, out_vec);
+            free(h_seq);
+            free(max_acc);
+            free(pids);
+            return n;
+        }
         for (size_t i = 0; i < n; i++) {
             const float *hi = h_seq + i * m->d_model;
             for (uint32_t j = 0; j < m->d_model; j++) {
@@ -1182,34 +1276,38 @@ static size_t embed_text_collds(const PulseModel *m, const BtokVocab *btok, int 
     if (n == 0) { free(pids); return 0; }
     uint32_t d = m->d_model;
     float *h_seq = (float *)malloc(n * d * sizeof(float));
-    if (m->bi_head || m->conv1d_io) {
+    if (m->bi_head || m->conv1d_io || m->use_v5) {
         forward_sequence_bihead(m, pids, n, h_seq, scratch);
     } else {
         for (size_t i = 0; i < n; i++) forward_step_hidden(m, state, pids[i], h_seq + i * d, scratch);
     }
     free(pids);
-    float *max_acc = (float *)malloc(d * sizeof(float));
-    for (uint32_t j = 0; j < d; j++) max_acc[j] = -1e30f;
-    for (size_t i = 0; i < n; i++) {
-        const float *hi = h_seq + i * d;
-        for (uint32_t j = 0; j < d; j++) {
-            out_single[j] += hi[j];
-            if (hi[j] > max_acc[j]) max_acc[j] = hi[j];
+    if (m->use_v5 && m->q_pool) {
+        pool_v5_attn_4band_l2(h_seq, m->q_pool, n, d, pool_mean_w, out_single);
+    } else {
+        float *max_acc = (float *)malloc(d * sizeof(float));
+        for (uint32_t j = 0; j < d; j++) max_acc[j] = -1e30f;
+        for (size_t i = 0; i < n; i++) {
+            const float *hi = h_seq + i * d;
+            for (uint32_t j = 0; j < d; j++) {
+                out_single[j] += hi[j];
+                if (hi[j] > max_acc[j]) max_acc[j] = hi[j];
+            }
         }
-    }
-    float inv_n = 1.0f / (float)n;
-    float mw = pool_mean_w < 0.0f ? 0.0f : (pool_mean_w > 1.0f ? 1.0f : pool_mean_w);
-    float xw = 1.0f - mw;
-    float sq = 0.0f;
-    for (uint32_t j = 0; j < d; j++) {
-        float val = mw * (out_single[j] * inv_n) + xw * max_acc[j];
-        out_single[j] = val;
-        sq += val * val;
-    }
-    free(max_acc);
-    if (sq > 1e-12f) {
-        float inv_norm = 1.0f / sqrtf(sq + 1e-8f);
-        for (uint32_t j = 0; j < d; j++) out_single[j] *= inv_norm;
+        float inv_n = 1.0f / (float)n;
+        float mw = pool_mean_w < 0.0f ? 0.0f : (pool_mean_w > 1.0f ? 1.0f : pool_mean_w);
+        float xw = 1.0f - mw;
+        float sq = 0.0f;
+        for (uint32_t j = 0; j < d; j++) {
+            float val = mw * (out_single[j] * inv_n) + xw * max_acc[j];
+            out_single[j] = val;
+            sq += val * val;
+        }
+        free(max_acc);
+        if (sq > 1e-12f) {
+            float inv_norm = 1.0f / sqrtf(sq + 1e-8f);
+            for (uint32_t j = 0; j < d; j++) out_single[j] *= inv_norm;
+        }
     }
     uint32_t k_lim = max_k < 1 ? 1 : (max_k > 32 ? 32 : max_k);
     uint32_t off = (lm_off < d) ? lm_off : 0u;
@@ -1442,10 +1540,10 @@ static int run_http_server(
         if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
             snprintf(
                 resp, RESP_CAP,
-                "{\"status\":\"ok\",\"engine\":\"pulsenet-edge\",\"arch\":\"Bi-Head-Tri-LDS-v4-Hybrid-1.58bit\","
-                "\"version\":\"1.4.0\",\"collds\":true,\"tmac_simd\":true,\"bi_head\":%s,\"householder\":%s,\"backend\":\"%s-%dT\",\"vocab_size\":%u,\"d_model\":%u,"
+                "{\"status\":\"ok\",\"engine\":\"pulsenet-edge\",\"arch\":\"Bi-Head-Tri-LDS-v5-Hybrid-1.58bit\","
+                "\"version\":\"1.5.0\",\"collds\":true,\"tmac_simd\":true,\"bi_head\":%s,\"householder\":%s,\"use_v5\":%s,\"backend\":\"%s-%dT\",\"vocab_size\":%u,\"d_model\":%u,"
                 "\"n_layers\":%u,\"n_heads\":%u,\"o1_state_bytes\":%zu,\"kv_cache_bytes\":0}",
-                m->bi_head ? "true" : "false", m->householder ? "true" : "false",
+                m->bi_head ? "true" : "false", m->householder ? "true" : "false", m->use_v5 ? "true" : "false",
                 PULSENET_HAS_NEON ? "NEON" : (PULSENET_HAS_AVX2 ? "AVX2" : "SCALAR"), g_num_threads,
                 m->vocab_size, m->d_model, m->n_layers, m->n_heads, state_n * sizeof(float));
             send_http_json(cli, 200, "OK", resp);
